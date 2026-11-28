@@ -318,20 +318,118 @@ def _unexpected_model_behavior() -> pydantic_ai.exceptions.UnexpectedModelBehavi
     )
 
 
+def _connection_error() -> openai.APIConnectionError:
+    """Build a real openai APIConnectionError, the SDK's transport failure."""
+    request = httpx2.Request("POST", "https://api.openai.com/v1")
+    return openai.APIConnectionError(request=request)
+
+
+# Transient failures retry until the final attempt; the boundary is tested below.
 @pytest.mark.parametrize(
     "exc",
-    [
-        asyncio.TimeoutError(),
-        _validation_error(),
-        _api_error(),
-        _unexpected_model_behavior(),
-    ],
-    ids=["timeout", "validation", "api_error", "unexpected_model"],
+    [TimeoutError(), _connection_error()],
+    ids=["timeout", "connection"],
 )
-async def test_llm_failure_falls_back_to_plain_digest(
-    queue_store: QueueStore, tmp_path: Path, exc: BaseException
+@pytest.mark.parametrize("prior_attempts", [0, 1], ids=["first", "second"])
+async def test_transient_llm_failure_reschedules_without_posting(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    exc: BaseException,
+    prior_attempts: int,
 ) -> None:
-    """A timeout, validation, API, or unexpected-model error falls back without bumping attempts."""
+    """A transient failure before the final attempt posts nothing and retries later."""
+    # Arrange
+    settings = make_settings(
+        tmp_path,
+        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        openai_api_key="test-key",
+    )
+    now = 1000.0
+    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
+    for _ in range(prior_attempts):
+        queue_store.mark_llm_attempt(_VIDEO_ID)
+    sender = CountingSend()
+    embeds_sender = CountingSendEmbeds()
+    analyzer = FakeAnalyze(raises=exc)
+
+    # Act
+    await _run(
+        queue_store,
+        tmp_path,
+        settings=settings,
+        now=now,
+        analyze=analyzer,
+        sender=sender,
+        embeds_sender=embeds_sender,
+    )
+
+    # Assert
+    assert analyzer.calls == 1
+    assert sender.calls == 0
+    assert embeds_sender.calls == 0
+    row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
+    assert row["terminal_state"] is None
+    assert row["next_attempt_at"] > now
+    assert row["llm_attempts"] == prior_attempts + 1
+
+
+async def test_final_transient_llm_failure_posts_error_notice_only(
+    queue_store: QueueStore, tmp_path: Path
+) -> None:
+    """A timeout on the third attempt posts an error notice with no transcript text."""
+    # Arrange
+    settings = make_settings(
+        tmp_path,
+        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        openai_api_key="test-key",
+    )
+    now = 1000.0
+    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
+    queue_store.mark_llm_attempt(_VIDEO_ID)
+    queue_store.mark_llm_attempt(_VIDEO_ID)
+    sender = CountingSend()
+    embeds_sender = CountingSendEmbeds()
+    analyzer = FakeAnalyze(raises=TimeoutError())
+
+    # Act
+    await _run(
+        queue_store,
+        tmp_path,
+        settings=settings,
+        now=now,
+        analyze=analyzer,
+        sender=sender,
+        embeds_sender=embeds_sender,
+    )
+
+    # Assert
+    assert sender.calls == 1
+    assert embeds_sender.calls == 0
+    # TimeoutError() has an empty message, so the notice shows only the type name.
+    assert sender.contents[0].count("⚠️ Summary failed: TimeoutError") == 1
+    assert "Hello transcript" not in sender.contents[0]
+    row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
+    assert row["terminal_state"] == "DONE"
+    assert row["detail"] == "llm_error"
+    assert row["llm_attempts"] == 3
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (
+            pydantic_ai.exceptions.UnexpectedModelBehavior("bad shape"),
+            "⚠️ Summary failed: UnexpectedModelBehavior: bad shape",
+        ),
+        (_api_error(), "⚠️ Summary failed: APIError: boom"),
+        (_validation_error(), "⚠️ Summary failed: ValidationError"),
+    ],
+    ids=["unexpected_model", "api_error", "validation"],
+)
+async def test_permanent_llm_failure_posts_error_notice_immediately(
+    queue_store: QueueStore, tmp_path: Path, exc: BaseException, expected: str
+) -> None:
+    """A permanent failure posts the error type and message on the first attempt."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -359,9 +457,11 @@ async def test_llm_failure_falls_back_to_plain_digest(
     assert analyzer.calls == 1
     assert sender.calls == 1
     assert embeds_sender.calls == 0
+    assert expected in sender.contents[0]
+    assert "Hello transcript" not in sender.contents[0]
     row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
     assert row["terminal_state"] == "DONE"
-    assert row["detail"] == "llm_fallback"
+    assert row["detail"] == "llm_error"
     # An LLM failure is not a probe, so attempts stays at the cached-path value.
     assert row["attempts"] == 1
 

@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS videos (
     terminal_state  TEXT,
     detail          TEXT,
     rate_limit_streak INTEGER NOT NULL DEFAULT 0,
+    llm_attempts    INTEGER NOT NULL DEFAULT 0,
     topic_id TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_due
@@ -94,6 +95,7 @@ CREATE TABLE IF NOT EXISTS failure_alerts (
 _MIGRATIONS = (
     "ALTER TABLE videos ADD COLUMN rate_limit_streak INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE videos ADD COLUMN audio_path TEXT",
+    "ALTER TABLE videos ADD COLUMN llm_attempts INTEGER NOT NULL DEFAULT 0",
 )
 
 
@@ -135,6 +137,7 @@ class QueueRecord:
     terminal_state: TerminalState | None
     detail: str | None
     rate_limit_streak: int
+    llm_attempts: int
     topic_id: str = "default"
 
 
@@ -231,6 +234,8 @@ class QueueStore:
             # The column always exists: __init__ creates the table with it and
             # migrates older databases before any row is read.
             rate_limit_streak=int(row["rate_limit_streak"]),
+            # Same guarantee as rate_limit_streak: the migration adds the column.
+            llm_attempts=int(row["llm_attempts"]),
             topic_id=row["topic_id"],
         )
 
@@ -335,6 +340,20 @@ class QueueStore:
         self._conn.execute(
             f"UPDATE videos SET {', '.join(assignments)} WHERE video_id = ?",
             params,
+        )
+        self._conn.commit()
+
+    def mark_llm_attempt(self, video_id: str) -> None:
+        """Count one takeaway LLM call for ``video_id``.
+
+        This is separate from ``mark_attempt``: ``attempts`` counts download
+        probes, while ``llm_attempts`` counts LLM calls, so a retried call does
+        not touch the probe schedule.
+        """
+        self._ensure_open()
+        self._conn.execute(
+            "UPDATE videos SET llm_attempts = llm_attempts + 1 WHERE video_id = ?",
+            (video_id,),
         )
         self._conn.commit()
 

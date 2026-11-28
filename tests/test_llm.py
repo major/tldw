@@ -501,6 +501,23 @@ async def test_openai_analyzer_build_client_sets_bearer_token() -> None:
         await client.close()
 
 
+async def test_openai_analyzer_build_client_sets_timeout_and_retries() -> None:
+    """Each request gets its own timeout and two SDK retries inside the overall budget."""
+    # Arrange
+    settings = make_settings(openai_api_key="test-key", llm_request_timeout_seconds=42.0)
+    analyzer = OpenAIAnalyzer(settings)
+
+    # Act
+    client = analyzer._build_client()
+
+    # Assert
+    try:
+        assert client.timeout == 42.0
+        assert client.max_retries == 2
+    finally:
+        await client.close()
+
+
 def test_openai_analyzer_requires_api_key() -> None:
     """Building the client without an API key raises ValueError."""
     analyzer = OpenAIAnalyzer(make_settings(openai_api_key=None))

@@ -83,6 +83,10 @@ DEFAULT_RECORD_PACING: float = 5.0
 # rather than drain the rate-limit budget. With backoff base 300s and cap
 # 3600s, seven waits total roughly 4 hours before the eighth 429 trips.
 DEFAULT_MAX_RATE_LIMIT_ATTEMPTS: int = 8
+# 🧭 Total takeaway LLM calls per record, counting the first try. Transient
+# failures reschedule until this many calls have run; the last failure then
+# posts an error notice instead of retrying again.
+DEFAULT_MAX_LLM_ATTEMPTS: int = 3
 
 # Type aliases for the injectable seams. The download and compress signatures
 # are left open (``...``) because the real implementations use keyword-only
@@ -358,9 +362,11 @@ async def _process_record_audio(
       5. transcribe (await); on 4xx APIStatusError → GIVE_UP_AUDIO.
       6. Write .txt transcript; delete compressed audio; reschedule
          transcript_path= (so a worker crash resumes at the LLM stage).
-      7. analyze (LLM); on failure fall back to plain digest (existing
-         behavior, adapted for the .txt path).
-      8. send_embeds; mark_terminal(DONE, detail="llm_embeds" or "plain").
+      7. analyze (LLM); a transient failure reschedules without posting until
+         DEFAULT_MAX_LLM_ATTEMPTS, and a permanent or final failure posts an
+         error notice with no transcript text.
+      8. send_embeds; mark_terminal(DONE, detail="llm_embeds"), or
+         mark_terminal(DONE, detail="llm_error") after an error notice.
 
     Each stage's success is persisted before the next stage runs, so a crash
     resumes at the last completed artifact. ``now`` is the clock seam for tests
@@ -847,12 +853,17 @@ async def _llm_and_send_stage(
     send_embeds: SendEmbedsFn,
     now: float,
 ) -> None:
-    """Run the LLM takeaway path over plain text, then fall back to a digest.
+    """Run the LLM takeaway path over plain text and deliver the result.
 
     The audio backend has no timed cues, so the LLM gets the raw transcript and
     ``snap_timestamps`` is not called: bullets may or may not carry timestamps.
-    An empty transcript, a missing key, or an LLM failure sends the plain
-    digest. A send failure reschedules without bumping attempts.
+
+    A transient LLM failure reschedules without posting until
+    ``DEFAULT_MAX_LLM_ATTEMPTS`` calls have run. A permanent failure, or a
+    transient one on the final call, posts an error notice that never includes
+    transcript text, then marks the record DONE with ``llm_error``. An empty
+    transcript or a missing key sends the plain digest. A send failure
+    reschedules without bumping attempts.
     """
 
     async def _send_plain(detail: str | None) -> None:
@@ -873,6 +884,42 @@ async def _llm_and_send_stage(
         )
         store.mark_terminal(record.video_id, TerminalState.DONE, detail=detail)
 
+    async def _send_llm_error(exc: BaseException) -> None:
+        """Post a one-line error notice with no transcript text, then mark DONE.
+
+        ``str(exc)`` can be empty (``TimeoutError()`` has no message), so the
+        notice then shows only the type name. Long messages are capped at 300
+        characters to keep the Discord body short.
+        """
+        logger.warning(
+            "LLM analysis failed for %s: %s; posting an error notice",
+            record.video_id,
+            type(exc).__name__,
+        )
+        # 🧭 Empty messages would render as a bare colon, so drop the suffix.
+        summary = (
+            f"{type(exc).__name__}: {str(exc)[:300]}"
+            if str(exc).strip()
+            else type(exc).__name__
+        )
+        message = format_message(
+            record.title,
+            record.channel_name,
+            record.url,
+            [f"⚠️ Summary failed: {summary}"],
+        )
+        await send(client, settings.discord_webhook_url, message)
+        record_failure(
+            settings,
+            store,
+            record,
+            "analysis",
+            "Analysis failed; posted an error notice.",
+            False,
+            now,
+        )
+        store.mark_terminal(record.video_id, TerminalState.DONE, detail="llm_error")
+
     try:
         if not text.strip():
             # An empty transcript still notifies; it is not a failure, so it
@@ -891,33 +938,53 @@ async def _llm_and_send_stage(
                 settings.llm_max_output_tokens,
                 len(text),
             )
+            # 🧭 Persist the call count before the call, so a crash mid-call still counts.
+            store.mark_llm_attempt(record.video_id)
+            attempt = record.llm_attempts + 1
             _llm_t0 = time.monotonic()
             try:
                 takeaways = await analyze(text, record.video_id, record.title)
             except (
                 TimeoutError,
-                ValidationError,
-                openai.APIError,
+                # 🧭 APITimeoutError is a subclass of APIConnectionError.
                 openai.APIConnectionError,
-                pydantic_ai.exceptions.UnexpectedModelBehavior,
+                openai.RateLimitError,
+                openai.InternalServerError,
             ) as exc:
-                # APIConnectionError is an APIError subclass; listing both is
-                # explicit about the failures we expect from the OpenAI API.
-                logger.warning(
-                    "LLM analysis failed for %s, falling back to plain digest: %s",
-                    record.video_id,
-                    exc,
-                )
-                record_failure(
-                    settings,
-                    store,
-                    record,
-                    "analysis",
-                    "Analysis failed; using a plain transcript fallback.",
-                    False,
-                    now,
-                )
-                await _send_plain(detail="llm_fallback")
+                if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
+                    logger.warning(
+                        "LLM call failed for %s with %s; attempt %d of %d, retrying",
+                        record.video_id,
+                        type(exc).__name__,
+                        attempt,
+                        DEFAULT_MAX_LLM_ATTEMPTS,
+                    )
+                    record_failure(
+                        settings,
+                        store,
+                        record,
+                        "analysis",
+                        f"Analysis failed ({type(exc).__name__}); retrying.",
+                        True,
+                        now,
+                    )
+                    # No jitter: the retry count is small and the delay stays predictable.
+                    delay = backoff_delay(
+                        attempt,
+                        base=settings.poll_base_seconds,
+                        cap=settings.poll_cap_seconds,
+                        jitter=0.0,
+                    )
+                    store.reschedule(record.video_id, next_attempt_at=now + delay)
+                    return
+                await _send_llm_error(exc)
+                return
+            except (
+                ValidationError,
+                pydantic_ai.exceptions.UnexpectedModelBehavior,
+                openai.APIError,
+            ) as exc:
+                await _send_llm_error(exc)
                 return
             _bullets = sum(len(t.bullets) for t in takeaways.items)
             logger.info(

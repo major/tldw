@@ -36,8 +36,10 @@ or destination snapshot: processing uses the current prompt and destination for
 that ID. Keep IDs stable and do not rename or reuse them while any backlog
 references them. Every topic uses the same structured output and audio
 transcription pipeline. The API key is required for transcription and the
-worker exits without it. An analysis failure after transcription can fall back
-to a plain digest; an empty transcript also produces a plain notification.
+worker exits without it. An analysis failure after transcription never posts
+the plain digest. Transient failures retry, up to 3 LLM attempts per video, and
+then a short failure notice is posted. An empty transcript also produces a
+short title and link notice.
 
 ## Preflight and migration
 

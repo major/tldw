@@ -213,6 +213,62 @@ def test_mark_attempt_bumps_attempts_and_sets_last_attempt_at(tmp_path: Path) ->
     store.close()
 
 
+def test_mark_llm_attempt_counts_llm_calls_without_touching_attempts(
+    tmp_path: Path,
+) -> None:
+    """Each LLM call bumps llm_attempts and leaves the download probe count alone."""
+    # Arrange
+    store = open_store(tmp_path / "queue.sqlite3")
+    store.enqueue(make_video_entry(), now=100.0)
+    store.mark_attempt("dQw4w9WgXcQ", now=100.0)
+
+    # Act
+    store.mark_llm_attempt("dQw4w9WgXcQ")
+    store.mark_llm_attempt("dQw4w9WgXcQ")
+    record = store.next_due(now=1e12)
+
+    # Assert
+    assert record is not None
+    assert record.llm_attempts == 2
+    assert record.attempts == 1
+    store.close()
+
+
+def test_existing_database_gains_llm_attempts_column_defaulting_to_zero(
+    tmp_path: Path,
+) -> None:
+    """A queue created before llm_attempts existed opens with the column at 0."""
+    # Arrange: a videos table with the columns that predate llm_attempts.
+    path = tmp_path / "queue.sqlite3"
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "CREATE TABLE videos ("
+        " video_id TEXT PRIMARY KEY, url TEXT NOT NULL, channel_id TEXT NOT NULL,"
+        " channel_name TEXT NOT NULL, title TEXT NOT NULL, published TEXT,"
+        " enqueued_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,"
+        " last_attempt_at REAL, next_attempt_at REAL NOT NULL,"
+        " transcript_path TEXT, audio_path TEXT, terminal_state TEXT, detail TEXT,"
+        " rate_limit_streak INTEGER NOT NULL DEFAULT 0,"
+        " topic_id TEXT NOT NULL DEFAULT 'default')"
+    )
+    conn.execute(
+        "INSERT INTO videos (video_id, url, channel_id, channel_name, title,"
+        " enqueued_at, next_attempt_at) VALUES"
+        " ('dQw4w9WgXcQ', 'https://example.test', 'chan', 'Chan', 'Title', 1, 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    # Act
+    store = open_store(path)
+    record = store.next_due(now=1e12)
+
+    # Assert
+    assert record is not None
+    assert record.llm_attempts == 0
+    store.close()
+
+
 def test_mark_attempt_with_default_now_uses_time_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

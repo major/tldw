@@ -124,8 +124,11 @@ def test_migration_preserves_old_rows(tmp_path: Path) -> None:
     # Assert
     with sqlite3.connect(path) as db:
         after = db.execute("SELECT * FROM videos ORDER BY video_id").fetchall()
-    assert [row[:-1] for row in after] == before
-    assert [row[-1] for row in after] == ["default", "default"]
+        new_columns = db.execute(
+            "SELECT llm_attempts, topic_id FROM videos ORDER BY video_id"
+        ).fetchall()
+    assert [row[: len(before[0])] for row in after] == before
+    assert new_columns == [(0, "default"), (0, "default")]
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -613,10 +616,10 @@ async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
     store.close()
 
 
-async def test_only_disabled_route_drains_plain_fallback_and_terminal_alert(
+async def test_only_disabled_route_drains_error_notice_and_terminal_alert(
     tmp_path: Path, topic_file: Path
 ) -> None:
-    """Retained disabled routes deliver cached fallback and terminal alerts."""
+    """Retained disabled routes deliver cached error notices and terminal alerts."""
     # Arrange
     doc = json.loads(topic_file.read_text())
     doc["topics"] = {"default": doc["topics"]["default"]}
@@ -645,8 +648,8 @@ async def test_only_disabled_route_drains_plain_fallback_and_terminal_alert(
         return httpx2.Response(204)
 
     async def fail_analysis(_text: str, _video: str, _title: str):
-        """Force the existing plain digest fallback."""
-        raise TimeoutError("model unavailable")
+        """Force a permanent failure that posts the error notice."""
+        raise RuntimeError("model unavailable")
 
     async def stop(_delay: float) -> None:
         """Stop after the first iteration."""
@@ -668,6 +671,9 @@ async def test_only_disabled_route_drains_plain_fallback_and_terminal_alert(
     assert len(requests) == 2
     assert all(url.startswith("https://example.test/one?") for url, _ in requests)
     assert "content" in requests[0][1] and "content" in requests[1][1]
+    contents = [body["content"] for _, body in requests]
+    assert any("Summary failed" in content for content in contents)
+    assert all("some transcript" not in content for content in contents)
     assert store.counts()["DONE"] == 1
     assert (
         store.next_failure_alert(topic_ids=["default"]) is not None

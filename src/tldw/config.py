@@ -59,7 +59,8 @@ class Settings(BaseSettings):
         TLDW_OPENAI_BASE_URL: base URL for the OpenAI-compatible endpoint.
         TLDW_OPENAI_MODEL: model name to request from the endpoint.
         TLDW_OPENAI_REASONING_EFFORT: reasoning effort for takeaways; one of low, medium, high, xhigh, max.
-        TLDW_LLM_TIMEOUT_SECONDS: per-call timeout for a takeaway request.
+        TLDW_LLM_TIMEOUT_SECONDS: overall budget for one takeaway call, including SDK retries.
+        TLDW_LLM_REQUEST_TIMEOUT_SECONDS: timeout for each HTTP request in a takeaway call.
         TLDW_LLM_MAX_OUTPUT_TOKENS: max tokens the takeaway model may generate.
         TLDW_LLM_MAX_INPUT_CHARS: hard cap on transcript characters sent to the LLM.
         TLDW_TAKEAWAY_MAX_BULLETS: max bullets kept per takeaway item.
@@ -127,7 +128,10 @@ class Settings(BaseSettings):
     # allowed here. Reasoning tokens count toward max_output_tokens, which is
     # why the output budget below is large.
     openai_reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    llm_timeout_seconds: float = 180.0
+    llm_timeout_seconds: float = 600.0
+    # One HTTP attempt. Two of these (the try plus one SDK retry) fit inside
+    # llm_timeout_seconds with room for retry backoff.
+    llm_request_timeout_seconds: float = Field(default=240.0, gt=0)
     llm_max_output_tokens: int = 32768
     # Hard cap on transcript characters sent to the LLM. Longer transcripts are
     # truncated with a warning rather than rejected, so one long video cannot

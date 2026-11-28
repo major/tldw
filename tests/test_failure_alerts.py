@@ -59,6 +59,11 @@ def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:
             "llm_fallback",
             "Delivered using a plain transcript fallback.",
         ),
+        (
+            TerminalState.DONE,
+            "llm_error",
+            "Posted an error notice; no summary was generated.",
+        ),
         (TerminalState.GIVE_UP_AUDIO, None, "Stopped; no automatic retry."),
         (
             TerminalState.SKIPPED_LIVE,

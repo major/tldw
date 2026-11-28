@@ -18,7 +18,9 @@ import os
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from openai.resources.responses import AsyncResponses
 from openai.types.responses import Response
 from pydantic import ValidationError
@@ -33,7 +35,7 @@ from pydantic_ai.messages import (  # noqa: E402
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionDef, FunctionModel  # noqa: E402
-from pydantic_ai.exceptions import IncompleteToolCall  # noqa: E402
+from pydantic_ai.exceptions import IncompleteToolCall, ModelRateLimitError  # noqa: E402
 from pydantic_ai.usage import RequestUsage  # noqa: E402
 
 from helpers import make_settings, make_takeaways  # noqa: E402
@@ -499,6 +501,50 @@ async def test_openai_analyzer_build_client_sets_bearer_token() -> None:
         assert client.api_key == "test-key"
     finally:
         await client.close()
+
+
+async def test_openai_analyzer_build_client_sets_timeout_and_retries() -> None:
+    """Each request gets its own timeout and one SDK retry, so two tries fit the budget."""
+    # Arrange
+    settings = make_settings(openai_api_key="test-key", llm_request_timeout_seconds=42.0)
+    analyzer = OpenAIAnalyzer(settings)
+
+    # Act
+    client = analyzer._build_client()
+
+    # Assert
+    try:
+        assert client.timeout == 42.0
+        assert client.max_retries == 1
+    finally:
+        await client.close()
+
+
+async def test_openai_analyzer_429_escapes_as_model_rate_limit_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 escapes analyze() as ModelRateLimitError, the type the worker retries."""
+    # Arrange
+    def rate_limited(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            429, json={"error": {"message": "slow down", "type": "rate_limit_error"}}
+        )
+
+    analyzer = OpenAIAnalyzer(make_settings(openai_api_key="test-key"))
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(rate_limited)
+    ) as http_client:
+        monkeypatch.setattr(
+            analyzer,
+            "_build_client",
+            lambda: AsyncOpenAI(
+                api_key="test-key", http_client=http_client, max_retries=0
+            ),
+        )
+
+        # Act / Assert
+        with pytest.raises(ModelRateLimitError):
+            await analyzer.analyze("transcript", video_id="vid1", title="Title")
 
 
 def test_openai_analyzer_requires_api_key() -> None:

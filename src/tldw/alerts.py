@@ -74,11 +74,13 @@ async def flush_failure_alert(
         if alert is None:
             return True
         if alert.current_terminal_state == "DONE":
-            disposition = (
-                "Delivered using a plain transcript fallback."
-                if alert.current_detail == "llm_fallback"
-                else "Video summary delivered successfully."
-            )
+            if alert.current_detail == "llm_fallback":
+                # Older rows from before the error-notice change.
+                disposition = "Delivered using a plain transcript fallback."
+            elif alert.current_detail == "llm_error":
+                disposition = "Posted an error notice; no summary was generated."
+            else:
+                disposition = "Video summary delivered successfully."
         elif alert.current_terminal_state == "SKIPPED_LIVE":
             disposition = "Skipped because live events are excluded; no automatic retry."
         elif alert.current_terminal_state and alert.current_terminal_state.startswith(

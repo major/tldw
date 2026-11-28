@@ -66,9 +66,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_OUTPUT_RETRIES: int = 2
 
 # 🧭 SDK retries for transient HTTP failures (connection errors, 429, 5xx). Each
-# try is bounded by llm_request_timeout_seconds, so a hung request is abandoned
-# and retried inside the overall llm_timeout_seconds budget.
-DEFAULT_LLM_MAX_RETRIES: int = 2
+# try is bounded by llm_request_timeout_seconds (240s), so one retry gives two
+# tries inside the 600s llm_timeout_seconds budget. A hung request is abandoned
+# rather than waited on.
+DEFAULT_LLM_MAX_RETRIES: int = 1
 
 # The transcript may arrive with [m:ss] / [h:mm:ss] anchors, or without (the
 # model does the segmenting itself). The prompt asks for timestamps when anchors

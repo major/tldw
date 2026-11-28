@@ -129,9 +129,9 @@ class Settings(BaseSettings):
     # why the output budget below is large.
     openai_reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     llm_timeout_seconds: float = 600.0
-    # One HTTP attempt. Three of these fit inside llm_timeout_seconds with room
-    # for SDK retry backoff.
-    llm_request_timeout_seconds: float = Field(default=180.0, gt=0)
+    # One HTTP attempt. Two of these (the try plus one SDK retry) fit inside
+    # llm_timeout_seconds with room for retry backoff.
+    llm_request_timeout_seconds: float = Field(default=240.0, gt=0)
     llm_max_output_tokens: int = 32768
     # Hard cap on transcript characters sent to the LLM. Longer transcripts are
     # truncated with a warning rather than rejected, so one long video cannot

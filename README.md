@@ -59,7 +59,7 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_OPENAI_MODEL` | No | `gpt-6.2-sol` | Model name to request from the endpoint |
 | `TLDW_OPENAI_REASONING_EFFORT` | No | `high` | Reasoning effort for takeaway requests. One of `low`, `medium`, `high`, `xhigh`, or `max`. `none` and `minimal` are rejected at startup |
 | `TLDW_LLM_TIMEOUT_SECONDS` | No | `600.0` | Overall budget for one takeaway call, including SDK retries |
-| `TLDW_LLM_REQUEST_TIMEOUT_SECONDS` | No | `180.0` | Timeout for each HTTP request to the takeaway model. Must be greater than 0. The SDK retries transient HTTP failures up to 2 times |
+| `TLDW_LLM_REQUEST_TIMEOUT_SECONDS` | No | `240.0` | Timeout for each HTTP request to the takeaway model. Must be greater than 0. The SDK retries transient HTTP failures up to 1 time |
 | `TLDW_LLM_MAX_OUTPUT_TOKENS` | No | `32768` | Maximum tokens the takeaway model may generate, including reasoning tokens |
 | `TLDW_LLM_MAX_INPUT_CHARS` | No | `300000` | Hard cap on transcript characters sent to the model. Longer transcripts are truncated with a warning |
 | `TLDW_TAKEAWAY_MAX_BULLETS` | No | `5` | Maximum bullets kept per takeaway |

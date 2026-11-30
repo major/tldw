@@ -1,21 +1,21 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Public PubSub callback and durable intake queue.
+Description: Public PubSub callback, durable intake queue, and job capture.
 
 Parameters:
   CodeBucket:
     Type: String
     MinLength: 1
-    Description: S3 bucket containing the callback ZIP.
+    Description: S3 bucket containing the shared Lambda ZIP.
   CodeKey:
     Type: String
     MinLength: 1
-    Description: S3 object key for the callback ZIP.
+    Description: S3 object key for the shared Lambda ZIP.
   CodeVersion:
     Type: String
     MinLength: 1
     AllowedPattern: '(?!null$).+'
     ConstraintDescription: Enter a non-null S3 object version ID.
-    Description: S3 object version ID for the callback ZIP.
+    Description: S3 object version ID for the shared Lambda ZIP.
   ChannelIds:
     Type: String
     AllowedPattern: 'UC[A-Za-z0-9_-]{22}(,UC[A-Za-z0-9_-]{22})*'
@@ -29,9 +29,14 @@ Parameters:
     Type: String
     Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
+  CaptureEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
 
 Conditions:
   RenewalScheduleEnabled: !Equals [!Ref RenewalScheduleState, ENABLED]
+  CaptureIsEnabled: !Equals [!Ref CaptureEnabled, 'true']
 
 Resources:
   IntakeQueue:
@@ -42,6 +47,96 @@ Resources:
       DelaySeconds: 300
       MessageRetentionPeriod: 1209600
       SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CaptureDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  CaptureDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  Jobs:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: video_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: video_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  CaptureLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-capture
+      RetentionInDays: 14
+
+  CaptureRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Capture
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt Jobs.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:GetQueueAttributes
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                Resource: !GetAtt IntakeQueue.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CaptureLogGroup.Arn
+
+  CaptureFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-capture
+      Runtime: python3.14
+      Handler: capture.handler
+      Architectures: [arm64]
+      Timeout: 30
+      Role: !GetAtt CaptureRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !Ref CodeVersion
+      Environment:
+        Variables:
+          JOBS_TABLE: !Ref Jobs
+          CHANNEL_IDS: !Ref ChannelIds
+
+  CaptureMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt IntakeQueue.Arn
+      FunctionName: !Ref CaptureFunction
+      Enabled: !If [CaptureIsEnabled, true, false]
+      BatchSize: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
 
   HubSecret:
     Type: AWS::SecretsManager::Secret
@@ -284,6 +379,42 @@ Resources:
       AlarmActions:
         - !Ref RenewalAlarmTopic
 
+  CaptureDeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Inspect failed capture messages and fix the capture failure before redriving.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt CaptureDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref RenewalAlarmTopic
+
+  IntakeQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Check the capture mapping and Lambda logs when intake messages are older than 48 hours.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt IntakeQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 172800
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref RenewalAlarmTopic
+
 Outputs:
   CallbackUrl:
     Value: !Sub ${CallbackFunctionUrl.FunctionUrl}pubsub/callback
@@ -299,3 +430,11 @@ Outputs:
     Value: !Ref RenewalFunction
   RenewalAlarmTopicArn:
     Value: !Ref RenewalAlarmTopic
+  JobsTableName:
+    Value: !Ref Jobs
+  CaptureFunctionName:
+    Value: !Ref CaptureFunction
+  CaptureMappingId:
+    Value: !Ref CaptureMapping
+  CaptureDeadLetterQueueUrl:
+    Value: !Ref CaptureDeadLetterQueue

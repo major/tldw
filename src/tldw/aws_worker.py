@@ -94,24 +94,32 @@ async def run(
             store = DynamoJobs(
                 lock,
                 ArtifactCache(client_factory("s3"), bucket, root / "cache"),
+                giveup_seconds=settings.giveup_seconds,
                 canary_video_id=canary,
             )
+            intent_video_id = None
 
-            def mark_intent() -> None:
-                """Fence delivery to the row selected by this tick."""
-                if store.selected_video_id is None:
+            def before_post() -> None:
+                """Set intent once, then fence each subsequent HTTP attempt."""
+                nonlocal intent_video_id
+                video_id = store.selected_video_id
+                if video_id is None:
                     raise RuntimeError("No job selected for Discord delivery")
-                store.mark_send_intent(store.selected_video_id)
+                if intent_video_id is None:
+                    store.mark_send_intent(video_id)
+                    intent_video_id = video_id
+                elif video_id == intent_video_id:
+                    store.check_send_intent(video_id)
+                else:
+                    raise RuntimeError("Discord delivery job changed within tick")
 
             async def send(*args: Any, **kwargs: Any) -> None:
                 """Persist intent before posting any text chunks."""
-                mark_intent()
-                await discord_send(*args, **kwargs)
+                await discord_send(*args, **kwargs, before_post=before_post)
 
             async def send_embeds(*args: Any, **kwargs: Any) -> None:
                 """Persist intent before posting any embed batches."""
-                mark_intent()
-                await discord_send_embeds(*args, **kwargs)
+                await discord_send_embeds(*args, **kwargs, before_post=before_post)
 
             async with httpx2.AsyncClient() as client:
                 await transcript_loop(
@@ -122,6 +130,7 @@ async def run(
                     send=send,
                     send_embeds=send_embeds,
                 )
+            store.check_delivery_outcome()
         finally:
             lock.release()
 

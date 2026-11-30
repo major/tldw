@@ -4,9 +4,14 @@ import time
 from collections.abc import Collection
 from typing import Any
 
+from botocore.exceptions import ClientError
+
 from tldw.aws_artifacts import ArtifactCache, ArtifactKind
 from tldw.aws_lock import WorkerLock
 from tldw.queue import FailureAlert, QueueRecord, TerminalState
+
+_TERMINAL_MARKERS = ("legacy_terminal_state", "terminal_state")
+_MISSING_CHECKPOINT_DELAY = 60.0
 
 
 class DynamoJobs:
@@ -17,11 +22,13 @@ class DynamoJobs:
         lock: WorkerLock,
         artifacts: ArtifactCache,
         *,
+        giveup_seconds: float,
         canary_video_id: str | None = None,
     ) -> None:
         """Bind a lock and its table to this task's artifact cache."""
         self.lock = lock
         self.artifacts = artifacts
+        self.giveup_seconds = giveup_seconds
         self.canary_video_id = canary_video_id
         self.selected_video_id: str | None = None
 
@@ -44,7 +51,7 @@ class DynamoJobs:
                 if (
                     row.get("status") != {"S": "pending"}
                     or "send_intent" in row
-                    or "legacy_terminal_state" in row
+                    or any(field in row for field in _TERMINAL_MARKERS)
                     or row.get("topic_id") != {"S": "default"}
                 ):
                     continue
@@ -63,23 +70,49 @@ class DynamoJobs:
             cursor = {"ExclusiveStartKey": key}
         if selected is None:
             return None
-        record = self._record(selected)
+        video_id = selected["video_id"]["S"]
+        audio_path = transcript_path = None
+        if now - float(selected["enqueued_at"]["N"]) <= self.giveup_seconds:
+            kind: ArtifactKind = (
+                "transcript" if "transcript_key" in selected else "audio"
+            )
+            pointer = f"{kind}_key"
+            if pointer in selected:
+                key = selected[pointer]["S"]
+                try:
+                    path = str(self.artifacts.restore(video_id, kind, key))
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") not in {
+                        "404",
+                        "NoSuchKey",
+                        "NotFound",
+                    }:
+                        raise
+                    self._update(
+                        video_id,
+                        fields={
+                            "next_attempt_at": {
+                                "N": str(now + _MISSING_CHECKPOINT_DELAY)
+                            }
+                        },
+                        remove=pointer,
+                        expected_pointer=key,
+                    )
+                    return None
+                if kind == "transcript":
+                    transcript_path = path
+                else:
+                    audio_path = path
+        record = self._record(selected, audio_path, transcript_path)
         self.selected_video_id = record.video_id
         return record
 
-    def _record(self, row: dict[str, Any]) -> QueueRecord:
-        """Decode capture fields and restore any durable checkpoints."""
-        video_id = row["video_id"]["S"]
-
-        def restore(kind: ArtifactKind) -> str | None:
-            """Return a local copy only for a saved key."""
-            item = row.get(f"{kind}_key")
-            return (
-                str(self.artifacts.restore(video_id, kind, item["S"])) if item else None
-            )
-
+    def _record(
+        self, row: dict[str, Any], audio_path: str | None, transcript_path: str | None
+    ) -> QueueRecord:
+        """Decode capture fields alongside the local checkpoint, if needed."""
         return QueueRecord(
-            video_id=video_id,
+            video_id=row["video_id"]["S"],
             url=row["url"]["S"],
             channel_id=row["channel_id"]["S"],
             channel_name=row["channel_name"]["S"],
@@ -91,8 +124,8 @@ class DynamoJobs:
             if "last_attempt_at" in row
             else None,
             next_attempt_at=float(row["next_attempt_at"]["N"]),
-            transcript_path=restore("transcript"),
-            audio_path=restore("audio"),
+            transcript_path=transcript_path,
+            audio_path=audio_path,
             terminal_state=None,
             detail=row.get("detail", {}).get("S"),
             rate_limit_streak=int(row.get("rate_limit_streak", {}).get("N", "0")),
@@ -107,11 +140,12 @@ class DynamoJobs:
         fields: dict[str, Any] | None = None,
         increment: str | None = None,
         remove: str | None = None,
+        expected_pointer: str | None = None,
         done: bool = False,
     ) -> None:
         """Apply a conditional update without recreating or reopening a job."""
-        names = {"#status": "status"}
-        values: dict[str, Any] = {":pending": {"S": "pending"}}
+        names: dict[str, str] = {}
+        values: dict[str, Any] = {}
         parts = []
         assignments = []
         for index, (field, value) in enumerate((fields or {}).items()):
@@ -128,27 +162,54 @@ class DynamoJobs:
             parts.append("ADD #counter :one")
         if not parts:
             return
-        intent_check = "attribute_not_exists(send_intent)"
-        if done:
-            intent_check = "send_intent = :intent"
+        condition = ""
+        if expected_pointer is not None:
+            condition = " AND #remove = :pointer"
+            values[":pointer"] = {"S": expected_pointer}
+        self._fenced_job(
+            video_id,
+            require_intent=done,
+            condition_suffix=condition,
+            update_expression=" ".join(parts),
+            names=names,
+            values=values,
+        )
+
+    def _fenced_job(
+        self,
+        video_id: str,
+        *,
+        require_intent: bool,
+        condition_suffix: str = "",
+        update_expression: str | None = None,
+        names: dict[str, str] | None = None,
+        values: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically check the exact lock owner and the pending job state."""
+        names = {"#status": "status", **(names or {})}
+        values = {":pending": {"S": "pending"}, **(values or {})}
+        conditions = ["#status = :pending"]
+        conditions.extend(
+            f"attribute_not_exists({field})" for field in _TERMINAL_MARKERS
+        )
+        if require_intent:
+            conditions.append("send_intent = :intent")
             values[":intent"] = {"BOOL": True}
+        else:
+            conditions.append("attribute_not_exists(send_intent)")
+        request = {
+            "TableName": self.lock.table,
+            "Key": {"video_id": {"S": video_id}},
+            "ConditionExpression": " AND ".join(conditions) + condition_suffix,
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": values,
+        }
+        action = "ConditionCheck"
+        if update_expression is not None:
+            action = "Update"
+            request["UpdateExpression"] = update_expression
         self.lock.db.transact_write_items(
-            TransactItems=[
-                self.lock.condition_check(),
-                {
-                    "Update": {
-                        "TableName": self.lock.table,
-                        "Key": {"video_id": {"S": video_id}},
-                        "ConditionExpression": (
-                            "#status = :pending AND attribute_not_exists(legacy_terminal_state)"
-                            f" AND {intent_check}"
-                        ),
-                        "UpdateExpression": " ".join(parts),
-                        "ExpressionAttributeNames": names,
-                        "ExpressionAttributeValues": values,
-                    }
-                },
-            ]
+            TransactItems=[self.lock.condition_check(), {action: request}]
         )
 
     def _checkpoint(
@@ -217,6 +278,29 @@ class DynamoJobs:
     def mark_send_intent(self, video_id: str) -> None:
         """Make the job non-drainable before any Discord side effect."""
         self._update(video_id, fields={"send_intent": {"BOOL": True}})
+
+    def check_send_intent(self, video_id: str) -> None:
+        """Fence another POST without modifying the job or its existing intent."""
+        self._fenced_job(video_id, require_intent=True)
+
+    def check_delivery_outcome(self) -> None:
+        """Report selected jobs with intent but no durable DONE for reconciliation."""
+        if (video_id := self.selected_video_id) is None:
+            return
+        message = f"Discord delivery outcome needs reconciliation for video {video_id}"
+        try:
+            row = self.lock.db.get_item(
+                TableName=self.lock.table,
+                Key={"video_id": {"S": video_id}},
+                ConsistentRead=True,
+            ).get("Item", {})
+        except Exception:
+            raise RuntimeError(message) from None
+        if row.get("send_intent") == {"BOOL": True} and not (
+            row.get("status") == {"S": "terminal"}
+            and row.get("terminal_state") == {"S": TerminalState.DONE.value}
+        ):
+            raise RuntimeError(message)
 
     def mark_terminal(
         self, video_id: str, state: TerminalState, *, detail: str | None = None

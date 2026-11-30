@@ -1,7 +1,11 @@
 """Check the ECS task entrypoint without live services."""
 
+import time
+from uuid import UUID
+
 import httpx2
 import pytest
+from test_aws_jobs import VIDEO, Dynamo, S3, captured
 
 from tldw.config import Settings
 
@@ -85,8 +89,9 @@ async def test_task_lifecycle(monkeypatch, outcome):
         if outcome == "lost":
             raise RuntimeError("not lock owner")
 
-    async def post(client, webhook, payload):
+    async def post(client, webhook, payload, *, before_post):
         """Assert no outbound call can precede durable intent."""
+        before_post()
         assert events == ["acquire", "intent"]
         events.append("post")
         if outcome == "crash":
@@ -96,6 +101,9 @@ async def test_task_lifecycle(monkeypatch, outcome):
     monkeypatch.setattr(aws_worker, "WorkerLock", Lock)
     monkeypatch.setattr(aws_worker, "transcript_loop", tick)
     monkeypatch.setattr(aws_worker.DynamoJobs, "mark_send_intent", intent)
+    monkeypatch.setattr(
+        aws_worker.DynamoJobs, "check_delivery_outcome", lambda self: None
+    )
     monkeypatch.setattr(aws_worker, "discord_send", post)
     monkeypatch.setattr(aws_worker, "discord_send_embeds", post)
     settings = Settings(
@@ -119,3 +127,103 @@ async def test_task_lifecycle(monkeypatch, outcome):
     else:
         assert events == ["acquire", "intent", "post", "release"]
         assert scratch is not None and not scratch.exists()
+
+
+@pytest.fixture
+def delivery_tick(monkeypatch):
+    """Wire fake AWS and HTTP to the real once-mode pipeline."""
+    from tldw import aws_worker
+
+    for name, value in {
+        "AWS_JOBS_TABLE": "jobs",
+        "AWS_ARTIFACT_BUCKET": "artifacts",
+        "AWS_WORKER_CLUSTER": "cluster",
+        "ECS_CONTAINER_METADATA_URI_V4": "http://metadata",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TLDW_CANARY_VIDEO_ID", raising=False)
+    key = f"transcripts/{VIDEO}.txt"
+    db = Dynamo(
+        captured(enqueued_at={"N": str(time.time())}, transcript_key={"S": key})
+    )
+    s3 = S3()
+    s3.objects[key] = b""
+    db.rows[VIDEO]["title"] = {"S": "long title " * 250}
+    monkeypatch.setattr(aws_worker, "_task_arn", lambda url: "task")
+
+    owner = UUID(int=1)
+    monkeypatch.setattr(aws_worker, "uuid4", lambda: owner)
+
+    def put(*, Item, **kwargs):
+        """Capture the actual runtime lock owner."""
+        db.owner = Item["owner"]["S"]
+
+    db.expected_owner = owner.hex
+    monkeypatch.setattr(db, "put_item", put, raising=False)
+    monkeypatch.setattr(db, "delete_item", lambda **kwargs: None, raising=False)
+
+    async def run(handler):
+        """Execute a real tick with only the HTTP transport replaced."""
+        client = httpx2.AsyncClient
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                aws_worker.httpx2,
+                "AsyncClient",
+                lambda: client(transport=httpx2.MockTransport(handler)),
+            )
+            await aws_worker.run(
+                Settings(
+                    discord_webhook_url="https://example.com/webhook",
+                    openai_api_key="key",
+                ),
+                client_factory={"dynamodb": db, "s3": s3, "ecs": None}.__getitem__,
+            )
+
+    return db, run
+
+
+@pytest.mark.parametrize("failure", ["second_chunk", "done_write"])
+async def test_ambiguous_chunk_exit(delivery_tick, failure):
+    """An ambiguous send exits loudly, retains intent, and cannot replay."""
+    db, run = delivery_tick
+    db.fail_done = failure == "done_write"
+    posts = []
+
+    def post(request):
+        """Accept the first chunk and optionally reject the next one."""
+        assert request.method == "POST"
+        assert db.rows[VIDEO]["send_intent"] == {"BOOL": True}
+        posts.append(request)
+        return httpx2.Response(
+            500 if failure == "second_chunk" and len(posts) == 2 else 200
+        )
+
+    with pytest.raises(RuntimeError, match=VIDEO) as error:
+        await run(post)
+    assert "https://" not in str(error.value)
+    assert len(posts) >= 2
+    assert db.rows[VIDEO]["send_intent"] == {"BOOL": True}
+    assert db.rows[VIDEO]["status"] == {"S": "pending"}
+    assert db.rows[VIDEO]["next_attempt_at"] == {"N": "5"}
+    count = len(posts)
+    await run(post)
+    assert len(posts) == count
+
+
+async def test_retry_rechecks_ownership(delivery_tick):
+    """A 429 never triggers another POST if ownership has changed."""
+    db, run = delivery_tick
+    posts = []
+
+    def post(request):
+        """Lose ownership after the first POST and request a retry."""
+        posts.append(request)
+        db.owner = "replacement"
+        return httpx2.Response(
+            429 if len(posts) == 1 else 200, headers={"Retry-After": "0"}
+        )
+
+    with pytest.raises(RuntimeError, match=VIDEO):
+        await run(post)
+    assert len(posts) == 1
+    assert db.rows[VIDEO]["send_intent"] == {"BOOL": True}

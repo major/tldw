@@ -3,9 +3,11 @@
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 
 from tldw.aws_artifacts import ArtifactCache
 from tldw.aws_lock import WorkerLock
+from tldw.config import Settings
 from tldw.queue import TerminalState
 
 VIDEO = "abcdefghijk"
@@ -41,6 +43,13 @@ class Dynamo:
         """Initialize a table with a live owner and capture rows."""
         self.rows = {row["video_id"]["S"]: row for row in rows}
         self.owner = "owner"
+        self.expected_owner = "owner"
+        self.fail_done = False
+
+    def get_item(self, *, TableName, Key, ConsistentRead):
+        """Read the current job."""
+        assert TableName == "jobs" and ConsistentRead
+        return {"Item": self.rows.get(Key["video_id"]["S"], {})}
 
     def scan(self, *, TableName, ConsistentRead, ExclusiveStartKey=None):
         """Return one row per page in insertion order."""
@@ -63,10 +72,10 @@ class Dynamo:
         assert (
             lock
             == WorkerLock(
-                "jobs", "cluster", "task", "owner", self, None
+                "jobs", "cluster", "task", self.expected_owner, self, None
             ).condition_check()["ConditionCheck"]
         )
-        update = change["Update"]
+        update = change.get("Update", change.get("ConditionCheck"))
         video = update["Key"]["video_id"]["S"]
         row = self.rows.get(video, {})
         values = update["ExpressionAttributeValues"]
@@ -79,8 +88,12 @@ class Dynamo:
             else:
                 name, value = condition.split(" = ")
                 holds = row.get(names.get(name, name)) == values[value]
-            if not holds or self.owner != "owner":
+            if not holds or self.owner != self.expected_owner:
                 raise Rejected
+        if "ConditionCheck" in change:
+            return
+        if self.fail_done and {"S": "DONE"} in values.values():
+            raise Rejected
         operation = ""
         tokens = iter(update["UpdateExpression"].replace(",", "").split())
         for part in tokens:
@@ -115,6 +128,8 @@ class S3:
     def download_file(self, bucket, key, filename):
         """Rehydrate bytes from the requested key."""
         assert bucket == "artifacts"
+        if key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         Path(filename).write_bytes(self.objects[key])
 
 
@@ -123,6 +138,7 @@ def queue(db, s3, scratch, **kwargs):
     from tldw.aws_jobs import DynamoJobs
 
     lock = WorkerLock("jobs", "cluster", "task", "owner", db, None)
+    kwargs.setdefault("giveup_seconds", Settings().giveup_seconds)
     return DynamoJobs(lock, ArtifactCache(s3, "artifacts", scratch), **kwargs)
 
 
@@ -196,6 +212,63 @@ def test_send_intent_fence(tmp_path):
     store.mark_terminal(VIDEO, TerminalState.DONE, detail="llm_embeds")
     assert db.rows[VIDEO]["terminal_state"] == {"S": "DONE"}
     assert db.rows[VIDEO]["detail"] == {"S": "llm_embeds"}
+
+
+@pytest.mark.parametrize(
+    "checkpoint", ["missing", "expired", "transcript", "transient"]
+)
+def test_missing_checkpoint_does_not_starve_second_job(
+    tmp_path, monkeypatch, checkpoint
+):
+    """Only missing required data is cleared; expiry and transcripts bypass audio."""
+    audio = f"audio/{VIDEO}.webm"
+    transcript = f"transcripts/{VIDEO}.txt"
+    first = captured(audio_key={"S": audio})
+    s3 = S3()
+    if checkpoint == "transcript":
+        first["transcript_key"] = {"S": transcript}
+        s3.objects[transcript] = b"transcript"
+    if checkpoint == "expired":
+        first["enqueued_at"] = {"N": "-172800"}
+    second = captured(OTHER, due=6)
+    db = Dynamo(first, second)
+    store = queue(db, s3, tmp_path)
+    if checkpoint == "transient":
+
+        def unavailable(*args):
+            """Simulate a retryable failure rather than an absent object."""
+            raise ClientError({"Error": {"Code": "503"}}, "HeadObject")
+
+        monkeypatch.setattr(s3, "download_file", unavailable)
+        with pytest.raises(ClientError, match="503"):
+            store.next_due(now=7)
+        assert first["audio_key"] == {"S": audio}
+        assert first["next_attempt_at"] == {"N": "5"}
+        return
+
+    record = store.next_due(now=7)
+    if checkpoint == "missing":
+        assert record is None or record.video_id == OTHER
+        assert "audio_key" not in first
+        assert 7 < float(first["next_attempt_at"]["N"]) < float("inf")
+        record = store.next_due(now=7)
+        assert record and record.video_id == OTHER
+    else:
+        assert record and record.video_id == VIDEO and record.audio_path is None
+        assert bool(record.transcript_path) == (checkpoint == "transcript")
+        assert first["audio_key"] == {"S": audio}
+
+
+def test_mixed_terminal_row_rejected(tmp_path):
+    """A pending status cannot override an existing terminal marker."""
+    row = captured(terminal_state={"S": "DONE"})
+    store = queue(Dynamo(row, captured(OTHER, due=6)), S3(), tmp_path)
+    record = store.next_due(now=7)
+    assert record and record.video_id == OTHER
+    with pytest.raises(Rejected):
+        store.mark_send_intent(VIDEO)
+    with pytest.raises(Rejected):
+        store.reschedule(VIDEO, next_attempt_at=20)
 
 
 def test_lost_owner_and_crash(tmp_path):

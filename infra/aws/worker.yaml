@@ -103,6 +103,8 @@ Resources:
 
   NetworkCanaryTask:
     Type: AWS::ECS::TaskDefinition
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       RequiresCompatibilities:
         - FARGATE
@@ -253,6 +255,8 @@ Resources:
 
   WorkerTaskDefinition:
     Type: AWS::ECS::TaskDefinition
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Condition: WorkerTaskEnabled
     Properties:
       Family: !Ref WorkerTaskFamily

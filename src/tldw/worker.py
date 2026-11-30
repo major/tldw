@@ -150,6 +150,7 @@ async def transcript_loop(
     store: QueueStore,
     client: httpx2.AsyncClient,
     *,
+    once: bool = False,
     sleep: SleepFn = asyncio.sleep,
     send: SendFn = discord_send,
     send_embeds: SendEmbedsFn = discord_send_embeds,
@@ -159,12 +160,15 @@ async def transcript_loop(
     transcribe: TranscribeFn | None = None,
     registry: TopicRegistry | None = None,
 ) -> None:
-    """Drain the queue forever, one record at a time, until cancelled.
+    """Drain the queue until cancelled, or run one tick with ``once=True``.
 
     Mirrors the lifecycle of ``_renewal_loop`` in app.py: it returns immediately
     when the pipeline is not configured, then runs forever in a ``while True``,
     catching and logging per-record exceptions so a single bad record never
     kills the loop.
+
+    A single tick handles at most one due record and one alert, without
+    sleeping between iterations. Queue read failures propagate in this mode.
 
     The default ``send`` and ``send_embeds`` are the real modules; tests inject
     fakes through the keyword arguments. The default ``sleep`` is
@@ -208,6 +212,7 @@ async def transcript_loop(
         store,
         client,
         settings,
+        once=once,
         sleep=sleep,
         download_audio=download_audio,
         compress_audio=compress_audio,
@@ -225,6 +230,7 @@ async def _run_loop(
     client: httpx2.AsyncClient,
     settings: Settings,
     *,
+    once: bool = False,
     sleep: SleepFn,
     download_audio: DownloadAudioFn,
     compress_audio: CompressAudioFn,
@@ -238,10 +244,10 @@ async def _run_loop(
     """Run the serial drain loop.
 
     Each iteration pulls the oldest due record from the supplied store and hands
-    it to ``_process_record_audio`` with the shared seams, then sleeps the
-    per-record pacing. An empty queue sleeps the long empty-queue interval. A
-    per-record exception is logged and the loop moves on, so one bad record can
-    never kill the worker.
+    it to ``_process_record_audio`` with the shared seams, then checks for an
+    alert. In daemon mode, the loop sleeps after the tick or after a queue read
+    failure. In once mode, it exits after the tick or raises on a read failure.
+    A per-record exception is logged without stopping alert delivery.
     """
     next_alert_attempt_at = 0.0
     cooldowns: dict[str, float] = {}
@@ -255,6 +261,8 @@ async def _run_loop(
         try:
             record = store.next_due(topic_ids=drainable)
         except Exception:
+            if once:
+                raise
             logger.exception("queue next_due raised")
             await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
             continue
@@ -306,6 +314,8 @@ async def _run_loop(
         elif time.monotonic() >= next_alert_attempt_at:
             if not await flush_failure_alert(settings, store, client):
                 next_alert_attempt_at = time.monotonic() + 60.0
+        if once:
+            return
         await sleep(
             DEFAULT_EMPTY_QUEUE_SLEEP if record is None else DEFAULT_RECORD_PACING
         )

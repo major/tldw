@@ -9,7 +9,7 @@ import httpx2
 import openai
 import pytest
 
-from helpers import make_capturing_transport, make_settings, make_video_entry
+from helpers import make_capturing_transport, make_settings, make_video_entry, never_sleep
 from tldw import alerts, worker
 from tldw.audio import DownloadResult, ProbeState
 from tldw.config import Settings
@@ -410,6 +410,44 @@ async def test_failed_delivery_then_idle_worker_flush(
     assert payload["content"].startswith(f"<@{USER}>")
     assert payload["allowed_mentions"] == {"parse": [], "users": [USER]}
     assert str(requests[-1].url).endswith("?wait=true")
+
+
+async def test_once_flushes_alert_when_no_video_due(
+    tmp_path: Path, queue_store: QueueStore
+) -> None:
+    """Send just one pending alert on an idle tick without sleeping."""
+    settings = make_settings(
+        tmp_path,
+        discord_alert_user_id=USER,
+        discord_webhook_url="https://discord.test/hook",
+        openai_api_key="sk-test",
+        audio_dir=tmp_path / "audio",
+    )
+    for video_id, now in (("video1", 1), ("video2", 2)):
+        queue_store.enqueue(make_video_entry(video_id), now=now)
+        queue_store.mark_terminal(video_id, TerminalState.GIVE_UP_AUDIO)
+        queue_store.enqueue_failure_alert(
+            video_id, "transcription", "Failed.", False, now=now
+        )
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, [httpx2.Response(204)])
+
+    async with httpx2.AsyncClient(transport=transport) as client:
+        await worker.transcript_loop(
+            settings,
+            queue_store,
+            client,
+            once=True,
+            sleep=never_sleep,
+            download_audio=FakeDownload([]),
+            transcribe=FakeTranscribe(),
+            analyze=FakeAnalyze(),
+        )
+
+    assert len(requests) == 1
+    pending = queue_store.next_failure_alert()
+    assert pending is not None
+    assert pending.video_id == "video2"
 
 
 async def test_not_ready_and_old_terminal_are_silent(

@@ -20,8 +20,12 @@ NOW = 1_800_000_000
 VERIFY_KEY = hmac.digest(SECRET.encode(), b"verify:allowed", "sha256").hex()
 
 
-class ConditionalCheckFailed(Exception):
-    """Stand in for DynamoDB's modeled conditional rejection."""
+class TransactionCanceled(Exception):
+    """Stand in for DynamoDB's modeled transaction rejection."""
+
+    def __init__(self, *codes):
+        """Provide positional cancellation reasons."""
+        self.response = {"CancellationReasons": [{"Code": code} for code in codes]}
 
 
 @pytest.fixture
@@ -36,15 +40,21 @@ def aws(monkeypatch):
     monkeypatch.setenv("QUEUE_URL", "test-queue")
     monkeypatch.setattr(time, "time", lambda: NOW)
     intents = Mock()
-    intents.exceptions.ConditionalCheckFailedException = ConditionalCheckFailed
+    intents.exceptions.TransactionCanceledException = TransactionCanceled
     queue = Mock()
-    monkeypatch.setattr(callback, "_client", {"dynamodb": intents, "sqs": queue}.__getitem__)
+    monkeypatch.setattr(
+        callback, "_client", {"dynamodb": intents, "sqs": queue}.__getitem__
+    )
     return callback.handler, intents, queue
 
 
-def verification(mode="subscribe", topic=TOPIC, challenge="private-challenge", key=VERIFY_KEY):
+def verification(
+    mode="subscribe", topic=TOPIC, challenge="private-challenge", key=VERIFY_KEY
+):
     """Build a Lambda URL v2 GET verification request."""
     params = {"hub.mode": mode, "hub.topic": topic}
+    if mode == "subscribe":
+        params["hub.lease_seconds"] = "9999999999"
     if challenge is not None:
         params["hub.challenge"] = challenge
     if key is not None:
@@ -100,7 +110,14 @@ def test_verify_channel(aws, caplog, mode, topic, challenge, status):
     assert "private-challenge" not in caplog.text
     assert VERIFY_KEY not in caplog.text
     assert SECRET not in caplog.text
-    assert intents.delete_item.call_count == int(status == 200)
+    assert intents.transact_write_items.call_count == int(status == 200)
+    if status == 200 and mode == "unsubscribe":
+        assert intents.transact_write_items.call_args.kwargs["TransactItems"][1] == {
+            "Delete": {
+                "TableName": "test-intents",
+                "Key": {"channel_id": {"S": "lease#allowed"}},
+            }
+        }
     queue.send_message.assert_not_called()
 
 
@@ -111,42 +128,118 @@ def test_verify_channel(aws, caplog, mode, topic, challenge, status):
         (("subscribe", NOW), False, [404]),
         (("unsubscribe", NOW + 1), False, [404]),
         (("subscribe", NOW + 1), False, [200, 404]),
-        (("subscribe", NOW + 1), True, [503]),
+        (
+            ("subscribe", NOW + 1),
+            RuntimeError(f"storage-marker {VERIFY_KEY} private-challenge {SECRET}"),
+            [503],
+        ),
+        (
+            ("subscribe", NOW + 1),
+            TransactionCanceled("ConditionalCheckFailed", "TransactionConflict"),
+            [503],
+        ),
+        (
+            ("subscribe", NOW + 1),
+            TransactionCanceled("None", "ConditionalCheckFailed"),
+            [503],
+        ),
+        (("subscribe", NOW + 1), TransactionCanceled("ConditionalCheckFailed"), [503]),
     ],
-    ids=["absent", "expired", "wrong-mode", "success-then-consumed", "storage-error"],
+    ids=[
+        "absent",
+        "expired",
+        "wrong-mode",
+        "committed",
+        "storage-error",
+        "mixed",
+        "second",
+        "incomplete",
+    ],
 )
 def test_pending_verification_intent(aws, caplog, pending, storage_error, statuses):
     """Require an atomic conditional delete and map its outcomes without leaks."""
     handler, intents, queue = aws
 
-    def delete_item(**_kwargs):
+    def transact_write_items(**_kwargs):
         """Simulate the storage outcome for the test intent."""
         nonlocal pending
         if storage_error:
-            raise RuntimeError(f"storage-marker {VERIFY_KEY} private-challenge {SECRET}")
+            raise storage_error
         if pending is None or pending[0] != "subscribe" or pending[1] <= NOW:
-            raise ConditionalCheckFailed
+            raise TransactionCanceled("ConditionalCheckFailed", "None")
         pending = None
 
-    intents.delete_item.side_effect = delete_item
+    intents.transact_write_items.side_effect = transact_write_items
     responses = [handler(verification(), None) for _ in statuses]
 
     assert [response["statusCode"] for response in responses] == statuses
     assert [response["body"] for response in responses] == [
         "private-challenge" if status == 200 else "" for status in statuses
     ]
-    assert intents.delete_item.call_args_list == [
+    assert intents.transact_write_items.call_args_list == [
         call(
-            TableName="test-intents",
-            Key={"channel_id": {"S": "allowed"}},
-            ConditionExpression="#mode = :mode AND expires_at > :now",
-            ExpressionAttributeNames={"#mode": "mode"},
-            ExpressionAttributeValues={":mode": {"S": "subscribe"}, ":now": {"N": str(NOW)}},
+            TransactItems=[
+                {
+                    "Delete": {
+                        "TableName": "test-intents",
+                        "Key": {"channel_id": {"S": "allowed"}},
+                        "ConditionExpression": "#mode = :mode AND expires_at > :now",
+                        "ExpressionAttributeNames": {"#mode": "mode"},
+                        "ExpressionAttributeValues": {
+                            ":mode": {"S": "subscribe"},
+                            ":now": {"N": str(NOW)},
+                        },
+                    }
+                },
+                {
+                    "Put": {
+                        "TableName": "test-intents",
+                        "Item": {
+                            "channel_id": {"S": "lease#allowed"},
+                            "verified_at": {"N": str(NOW)},
+                            "lease_seconds": {"N": "9999999999"},
+                            "lease_end": {"N": str(NOW + 9999999999)},
+                            "renew_at": {"N": str(NOW + 216000)},
+                        },
+                    }
+                },
+            ],
         )
     ] * len(statuses)
     queue.send_message.assert_not_called()
     for value in ("storage-marker", VERIFY_KEY, "private-challenge", SECRET):
         assert value not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "lease", [None, "", "0", "-1", "+1", " 1", "１", "1.0", "00000000001"]
+)
+def test_verify_rejects_invalid_lease(aws, lease):
+    """Reject missing or invalid grants before touching storage."""
+    handler, intents, _ = aws
+    event = verification()
+    if lease is None:
+        del event["queryStringParameters"]["hub.lease_seconds"]
+    else:
+        event["queryStringParameters"]["hub.lease_seconds"] = lease
+
+    assert handler(event, None)["statusCode"] == 404
+    intents.transact_write_items.assert_not_called()
+
+
+def test_verify_stores_short_grant(aws):
+    """Record an actual short grant and round the renewal offset down."""
+    handler, intents, _ = aws
+    event = verification()
+    event["queryStringParameters"]["hub.lease_seconds"] = "00003"
+
+    assert handler(event, None)["statusCode"] == 200
+    item = intents.transact_write_items.call_args.kwargs["TransactItems"][1]["Put"][
+        "Item"
+    ]
+    assert item["lease_seconds"] == {"N": "3"}
+    assert item["lease_end"] == {"N": str(NOW + 3)}
+    assert item["renew_at"] == {"N": str(NOW + 1)}
 
 
 @pytest.mark.parametrize(
@@ -173,7 +266,7 @@ def test_verify_capability(aws, key, challenge, status):
     assert response["body"] == (challenge if status == 200 else "")
     if status == 200:
         assert response["headers"]["x-content-type-options"] == "nosniff"
-    assert intents.delete_item.call_count == int(status == 200)
+    assert intents.transact_write_items.call_count == int(status == 200)
     queue.send_message.assert_not_called()
 
 
@@ -194,7 +287,7 @@ def test_binary_payload_and_utf8_byte_limit(aws, body, encoded, status):
         assert base64.b64decode(message["body_b64"]) == body
     else:
         queue.send_message.assert_not_called()
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
 
 
 @pytest.mark.parametrize("secret", [None, ""])
@@ -209,7 +302,7 @@ def test_missing_deployed_secret(aws, monkeypatch, secret):
     responses = [handler(event, None) for event in (verification(), delivery())]
 
     assert [response["statusCode"] for response in responses] == [503, 503]
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     queue.send_message.assert_not_called()
 
 
@@ -223,7 +316,7 @@ def test_signed_delivery_is_durable(aws, encoded):
     response = handler(event, None)
 
     assert response["statusCode"] == 200
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     queue.send_message.assert_called_once()
     kwargs = queue.send_message.call_args.kwargs
     assert set(kwargs) == {"QueueUrl", "MessageBody"}
@@ -243,7 +336,7 @@ def test_rejects_bad_signature(aws, signature):
     event["headers"] = {} if signature is None else {"x-hub-signature": signature}
 
     assert handler(event, None)["statusCode"] == 403
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     queue.send_message.assert_not_called()
 
 
@@ -265,29 +358,33 @@ def test_body_guards(aws, size, encoded, status):
         event["body"] = "!!!!"
 
     assert handler(event, None)["statusCode"] == status
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     assert queue.send_message.call_count == int(status == 200)
 
 
 def test_service_failure_is_retryable(aws, caplog):
     """Do not acknowledge a failed enqueue or expose its exception string."""
     handler, intents, queue = aws
-    queue.send_message.side_effect = RuntimeError(f"exception-marker {SECRET} {BODY.decode()}")
+    queue.send_message.side_effect = RuntimeError(
+        f"exception-marker {SECRET} {BODY.decode()}"
+    )
 
     assert handler(delivery(), None)["statusCode"] == 503
     queue.send_message.assert_called_once()
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     assert "exception-marker" not in caplog.text
     assert SECRET not in caplog.text
     assert BODY.decode().strip() not in caplog.text
 
 
-@pytest.mark.parametrize(("path", "method", "status"), [("/other", "GET", 404), (PATH, "PUT", 405)])
+@pytest.mark.parametrize(
+    ("path", "method", "status"), [("/other", "GET", 404), (PATH, "PUT", 405)]
+)
 def test_unsupported_route(aws, path, method, status):
     """Reject unsupported paths and methods without calling AWS."""
     handler, intents, queue = aws
     event = {"rawPath": path, "requestContext": {"http": {"method": method}}}
 
     assert handler(event, None)["statusCode"] == status
-    intents.delete_item.assert_not_called()
+    intents.transact_write_items.assert_not_called()
     queue.send_message.assert_not_called()

@@ -21,6 +21,7 @@ _MAX_ENCODED_BODY = 4 * ((_MAX_BODY + 2) // 3)
 _SIGNATURE = re.compile(r"sha1=([0-9a-fA-F]{40})")
 _VERIFY_KEY = re.compile(r"[0-9a-f]{64}")
 _CHALLENGE = re.compile(r"[+\-./0-9=A-Z_a-z]{1,512}")
+_LEASE_SECONDS = re.compile(r"[0-9]{1,10}")
 
 
 @cache
@@ -54,7 +55,9 @@ def _verify(params: dict[str, str], secret: bytes) -> dict[str, Any]:
 
     topic = params.get("hub.topic")
     channels = (entry.strip() for entry in os.environ.get("CHANNEL_IDS", "").split(","))
-    channel = next((entry for entry in channels if entry and topic == _TOPIC_PREFIX + entry), None)
+    channel = next(
+        (entry for entry in channels if entry and topic == _TOPIC_PREFIX + entry), None
+    )
     if channel is None:
         return _response(404)
 
@@ -62,26 +65,63 @@ def _verify(params: dict[str, str], secret: bytes) -> dict[str, Any]:
     if not hmac.compare_digest(expected, bytes.fromhex(key)):
         return _response(404)
 
+    lease = 0
+    if mode == "subscribe":
+        grant = params.get("hub.lease_seconds", "")
+        if not _LEASE_SECONDS.fullmatch(grant) or not (lease := int(grant)):
+            return _response(404)
+
     try:
+        now = int(time.time())
+        table = os.environ["PENDING_INTENTS_TABLE"]
+        lease_key = {"channel_id": {"S": f"lease#{channel}"}}
+        lease_change = {"Delete": {"TableName": table, "Key": lease_key}}
+        if mode == "subscribe":
+            lease_change = {
+                "Put": {
+                    "TableName": table,
+                    "Item": {
+                        **lease_key,
+                        "verified_at": {"N": str(now)},
+                        "lease_seconds": {"N": str(lease)},
+                        "lease_end": {"N": str(now + lease)},
+                        "renew_at": {"N": str(now + min(lease, 432000) // 2)},
+                    },
+                }
+            }
         intents = _client("dynamodb")
         try:
-            intents.delete_item(
-                TableName=os.environ["PENDING_INTENTS_TABLE"],
-                Key={"channel_id": {"S": channel}},
-                ConditionExpression="#mode = :mode AND expires_at > :now",
-                ExpressionAttributeNames={"#mode": "mode"},
-                ExpressionAttributeValues={
-                    ":mode": {"S": mode},
-                    ":now": {"N": str(int(time.time()))},
-                },
+            intents.transact_write_items(
+                TransactItems=[
+                    {
+                        "Delete": {
+                            "TableName": table,
+                            "Key": {"channel_id": {"S": channel}},
+                            "ConditionExpression": "#mode = :mode AND expires_at > :now",
+                            "ExpressionAttributeNames": {"#mode": "mode"},
+                            "ExpressionAttributeValues": {
+                                ":mode": {"S": mode},
+                                ":now": {"N": str(now)},
+                            },
+                        }
+                    },
+                    lease_change,
+                ],
             )
-        except intents.exceptions.ConditionalCheckFailedException:
-            return _response(404)
+        except intents.exceptions.TransactionCanceledException as error:
+            reasons = error.response.get("CancellationReasons")
+            if isinstance(reasons, list) and [
+                reason.get("Code") for reason in reasons
+            ] == ["ConditionalCheckFailed", "None"]:
+                return _response(404)
+            raise
     except Exception:
-        _LOGGER.warning("verification intent delete failed")
+        _LOGGER.warning("verification transaction failed")
         return _response(503)
 
-    _LOGGER.info(json.dumps({"event": "verification", "channel": channel, "mode": mode}))
+    _LOGGER.info(
+        json.dumps({"event": "verification", "channel": channel, "mode": mode})
+    )
     return _response(200, challenge)
 
 
@@ -93,7 +133,7 @@ def _deliver(event: dict[str, Any], secret: bytes) -> dict[str, Any]:
         return _response(413)
     try:
         raw = base64.b64decode(body, validate=True) if encoded else body.encode("utf-8")
-    except (binascii.Error, ValueError):
+    except binascii.Error, ValueError:
         return _response(400)
     if len(raw) > _MAX_BODY:
         return _response(413)
@@ -114,9 +154,13 @@ def _deliver(event: dict[str, Any], secret: bytes) -> dict[str, Any]:
     if not hmac.compare_digest(expected, bytes.fromhex(match[1])):
         return _response(403)
 
-    message = json.dumps({"version": 1, "body_b64": base64.b64encode(raw).decode("ascii")})
+    message = json.dumps(
+        {"version": 1, "body_b64": base64.b64encode(raw).decode("ascii")}
+    )
     try:
-        _client("sqs").send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=message)
+        _client("sqs").send_message(
+            QueueUrl=os.environ["QUEUE_URL"], MessageBody=message
+        )
     except Exception:
         _LOGGER.warning("delivery enqueue failed")
         return _response(503)

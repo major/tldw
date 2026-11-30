@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Admin-managed release roles for the existing tldw-worker stack in us-east-1.
+
+Parameters:
+  CanaryExecutionRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+'
+  WorkerExecutionRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+'
+  WorkerTaskRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+'
+  CanaryTaskDefinitionFamily:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_-]{1,255}'
+    Description: Existing canary task definition family without its revision.
+  WorkerTaskDefinitionFamily:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_-]{1,255}'
+    Description: Existing worker task definition family without its revision.
+  WorkerClusterArn:
+    Type: String
+    AllowedPattern: 'arn:aws:ecs:us-east-1:[0-9]{12}:cluster/[A-Za-z0-9_-]+'
+
+Resources:
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: UpdateExistingWorkerTaskDefinitions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: iam:GetRole
+                Resource:
+                  - !Ref CanaryExecutionRoleArn
+                  - !Ref WorkerExecutionRoleArn
+                  - !Ref WorkerTaskRoleArn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Ref CanaryExecutionRoleArn
+                  - !Ref WorkerExecutionRoleArn
+                  - !Ref WorkerTaskRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DescribeTaskDefinition
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecs:DeregisterTaskDefinition
+                  - ecs:ListTagsForResource
+                  - ecs:TagResource
+                  - ecs:UntagResource
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${CanaryTaskDefinitionFamily}:*
+                  - !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${WorkerTaskDefinitionFamily}:*
+              - Effect: Allow
+                Action: ecs:DescribeClusters
+                Resource: !Ref WorkerClusterArn
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeVpcs
+                  - logs:DescribeLogGroups
+                Resource: '*'
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:major@89910/tldw@1408999720:environment:production
+      Policies:
+        - PolicyName: PublishAndDeployWorkerRelease
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:DescribeImages
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tldw-worker
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/tldw-worker/*
+              - Effect: Allow
+                Action: cloudformation:UpdateStack
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/tldw-worker/*
+                Condition:
+                  ArnEquals:
+                    cloudformation:RoleArn: !GetAtt ExecutionRole.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+Outputs:
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
+  ExecutionRoleArn:
+    Value: !GetAtt ExecutionRole.Arn

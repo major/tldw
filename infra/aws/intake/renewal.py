@@ -12,7 +12,7 @@ _SAFE_LEAD = 4800
 @cache
 def _client() -> Any:
     """Reuse the Lambda runtime's DynamoDB client."""
-    import boto3  # ty: ignore[import-not-found]
+    import boto3
 
     return boto3.client("dynamodb")
 

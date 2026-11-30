@@ -21,7 +21,7 @@ _VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 @cache
 def _client() -> Any:
     """Reuse the Lambda runtime's DynamoDB client."""
-    import boto3  # ty: ignore[import-not-found]
+    import boto3
 
     return boto3.client("dynamodb")
 

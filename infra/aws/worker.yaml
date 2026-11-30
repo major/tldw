@@ -1,0 +1,292 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  On-demand Fargate network canary and optional worker. To test one configured public YouTube
+  video, override only the network-canary container command with yt-dlp arguments.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  WorkerImageDigest:
+    Type: String
+    AllowedPattern: 'sha256:[0-9a-f]{64}'
+    ConstraintDescription: Must be sha256 followed by a colon and 64 lowercase hex digits.
+  UseWorkerTask:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+  JobsTableArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:dynamodb:[a-z0-9-]+:[0-9]{12}:table/[A-Za-z0-9_.-]+'
+  DiscordWebhookSecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+'
+  OpenAIKeySecretArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+'
+
+Conditions:
+  WorkerTaskEnabled: !Equals [!Ref UseWorkerTask, 'true']
+
+Resources:
+  WorkerCluster:
+    Type: AWS::ECS::Cluster
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS egress only for the worker network canary
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 14
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PullWorkerImageAndWriteCanaryLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tldw-worker
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkerLogGroup}:log-stream:canary/network-canary/*
+
+  NetworkCanaryTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: network-canary
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/tldw-worker@${WorkerImageDigest}
+          Essential: true
+          EntryPoint:
+            - yt-dlp
+          Command:
+            - '--version'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: canary
+
+  WorkerArtifactBucket:
+    Type: AWS::S3::Bucket
+    Condition: WorkerTaskEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  WorkerArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: WorkerTaskEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref WorkerArtifactBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt WorkerArtifactBucket.Arn
+              - !Sub '${WorkerArtifactBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Condition: WorkerTaskEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AccessWorkerData
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # 🔒 DynamoDB authorizes transactions through their constituent actions.
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Scan
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:ConditionCheckItem
+                Resource: !Ref JobsTableArn
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${WorkerCluster}/*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt WorkerCluster.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${WorkerArtifactBucket.Arn}/audio/*'
+                  - !Sub '${WorkerArtifactBucket.Arn}/transcripts/*'
+
+  WorkerExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: WorkerTaskEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PullWorkerImageWriteLogsAndReadSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tldw-worker
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkerLogGroup}:log-stream:worker/worker/*
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DiscordWebhookSecretArn
+                  - !Ref OpenAIKeySecretArn
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: WorkerTaskEnabled
+    Properties:
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      TaskRoleArn: !GetAtt WorkerRole.Arn
+      ExecutionRoleArn: !GetAtt WorkerExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/tldw-worker@${WorkerImageDigest}
+          Essential: true
+          EntryPoint:
+            - python
+            - -m
+            - tldw.aws_worker
+          Environment:
+            - Name: AWS_JOBS_TABLE
+              Value: !Select [1, !Split ['/', !Ref JobsTableArn]]
+            - Name: AWS_ARTIFACT_BUCKET
+              Value: !Ref WorkerArtifactBucket
+            - Name: AWS_WORKER_CLUSTER
+              Value: !GetAtt WorkerCluster.Arn
+            - Name: TLDW_AUDIO_DIR
+              Value: /tmp/audio
+            - Name: TLDW_TRANSCRIPT_DIR
+              Value: /tmp/transcripts
+            - Name: TLDW_OPENAI_REASONING_EFFORT
+              Value: low
+            - Name: TLDW_LLM_MAX_OUTPUT_TOKENS
+              Value: '128000'
+          Secrets:
+            - Name: TLDW_OPENAI_API_KEY
+              ValueFrom: !Ref OpenAIKeySecretArn
+            - Name: TLDW_DISCORD_WEBHOOK_URL
+              ValueFrom: !Ref DiscordWebhookSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+Outputs:
+  ClusterArn:
+    Value: !GetAtt WorkerCluster.Arn
+  CanaryTaskDefinitionArn:
+    Value: !Ref NetworkCanaryTask
+  SecurityGroupId:
+    Value: !GetAtt WorkerSecurityGroup.GroupId
+  LogGroupName:
+    Value: !Ref WorkerLogGroup
+  WorkerTaskDefinitionArn:
+    Condition: WorkerTaskEnabled
+    Value: !Ref WorkerTaskDefinition
+  WorkerArtifactBucketName:
+    Condition: WorkerTaskEnabled
+    Value: !Ref WorkerArtifactBucket
+  WorkerRoleArn:
+    Condition: WorkerTaskEnabled
+    Value: !GetAtt WorkerRole.Arn
+  WorkerExecutionRoleArn:
+    Condition: WorkerTaskEnabled
+    Value: !GetAtt WorkerExecutionRole.Arn

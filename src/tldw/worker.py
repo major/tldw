@@ -34,8 +34,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
+from typing import Protocol
 
 import httpx2
 
@@ -49,6 +50,7 @@ import httpx2
 lazy import openai
 lazy import pydantic_ai.exceptions
 
+from tldw.alerts import AlertStore, flush_failure_alert, record_failure
 from tldw.audio import (
     CompressError,
     DownloadResult,
@@ -57,16 +59,15 @@ from tldw.audio import (
 )
 from tldw.audio import compress_audio as audio_compress
 from tldw.audio import download_audio as audio_download
-from tldw.alerts import flush_failure_alert, record_failure
 from tldw.backoff import backoff_delay
 from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
 from tldw.llm import OpenAIAnalyzer, TakeawayAnalyzer, Takeaways
-from tldw.queue import QueueRecord, QueueStore, TerminalState
-from tldw.transcribe import TranscribeError, build_prompt, transcribe
+from tldw.queue import QueueRecord, TerminalState
 from tldw.topics import TopicRegistry
+from tldw.transcribe import TranscribeError, build_prompt, transcribe
 
 __all__ = ["transcript_loop"]
 
@@ -104,6 +105,44 @@ TranscribeFn = Callable[..., Awaitable[str]]
 context lets the caller pass ``title`` and ``channel_name`` so the
 transcription prompt can be built from the entry metadata. Tests inject
 fakes via the same shape."""
+
+
+class WorkerStore(AlertStore, Protocol):
+    """Queue operations used by the transcript pipeline."""
+
+    def next_due(self, *, topic_ids: Collection[str] | None = None) -> QueueRecord | None:
+        """Find a due job."""
+        ...
+
+    def mark_attempt(self, video_id: str, *, now: float | None = None) -> None:
+        """Count an attempt."""
+        ...
+
+    def mark_llm_attempt(self, video_id: str) -> None:
+        """Count an LLM attempt."""
+        ...
+
+    def reschedule(
+        self,
+        video_id: str,
+        *,
+        next_attempt_at: float | None = None,
+        transcript_path: str | None = None,
+        audio_path: str | None = None,
+        rate_limit_streak: int | None = None,
+    ) -> None:
+        """Update the schedule or checkpoints."""
+        ...
+
+    def clear_audio_path(self, video_id: str) -> None:
+        """Clear the audio checkpoint."""
+        ...
+
+    def mark_terminal(
+        self, video_id: str, state: TerminalState, *, detail: str | None = None
+    ) -> None:
+        """Resolve a job."""
+        ...
 
 
 def _default_analyze_factory(
@@ -147,7 +186,7 @@ def _default_transcribe_factory(settings: Settings) -> TranscribeFn:
 
 async def transcript_loop(
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     client: httpx2.AsyncClient,
     *,
     once: bool = False,
@@ -226,7 +265,7 @@ async def transcript_loop(
 
 
 async def _run_loop(
-    store: QueueStore,
+    store: WorkerStore,
     client: httpx2.AsyncClient,
     settings: Settings,
     *,
@@ -345,7 +384,7 @@ def first_lines(text: str, n: int) -> list[str]:
 async def _process_record_audio(
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     client: httpx2.AsyncClient,
     *,
     download_audio: DownloadAudioFn,
@@ -501,7 +540,7 @@ async def _process_record_audio(
 async def _download_stage(
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     *,
     download_audio: DownloadAudioFn,
     now: float,
@@ -652,7 +691,7 @@ async def _compress_stage(
     raw: Path,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     *,
     compress_audio: CompressAudioFn,
     now: float,
@@ -711,7 +750,7 @@ async def _transcribe_stage(
     compressed: Path,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     *,
     transcribe: TranscribeFn,
     now: float,
@@ -869,7 +908,7 @@ async def _llm_and_send_stage(
     text: str,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: WorkerStore,
     client: httpx2.AsyncClient,
     *,
     analyze: AnalyzeFn,

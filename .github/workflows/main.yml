@@ -145,3 +145,62 @@ jobs:
             git commit -m "🤖 Update tldw deployment to ${DIGEST}"
             git push
           fi
+
+  aws-validation:
+    name: AWS template and runtime validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        run: |
+          python3 -m pip install --user --disable-pip-version-check "uv==0.12.18"
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+
+      - name: Validate CloudFormation templates
+        run: uv tool run --python 3.14 --from cfn-lint==1.61.0 cfn-lint --regions us-east-1 --template infra/aws/*.yaml
+
+      - name: Test on the Lambda runtime
+        env:
+          PYTHONPATH: src
+        run: |
+          uv run --no-project --python 3.14 --with pytest==9.2.0 --with boto3==1.42.39 \
+            pytest -c /dev/null tests/test_aws_intake.py tests/test_aws_renewal.py \
+            tests/test_websub_request.py tests/test_aws_capture.py
+
+  deploy-aws:
+    name: Deploy AWS production intake
+    needs: [quality, aws-validation]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: aws-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        run: |
+          python3 -m pip install --user --disable-pip-version-check "uv==0.12.18"
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Update production intake stack
+        env:
+          AWS_CFN_EXECUTION_ROLE_ARN: ${{ vars.AWS_CFN_EXECUTION_ROLE_ARN }}
+        run: uv run --no-project --python 3.14 --with boto3==1.42.39 python scripts/deploy_aws.py

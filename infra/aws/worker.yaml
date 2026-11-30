@@ -23,6 +23,29 @@ Parameters:
   OpenAIKeySecretArn:
     Type: String
     AllowedPattern: 'arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+'
+  WorkerTaskFamily:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_-]{1,255}'
+    Description: Existing worker task definition family without its revision.
+  WorkerSubnets:
+    Type: CommaDelimitedList
+    AllowedPattern: 'subnet-[0-9a-f]+'
+    Description: Worker subnet IDs in the configured VPC.
+  DispatchBucket:
+    Type: String
+    AllowedPattern: '[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]'
+    Description: ArtifactBucketName from the bootstrap stack.
+  DispatchKey:
+    Type: String
+    AllowedPattern: 'intake/[0-9a-f]{64}/bundle\.zip'
+  DispatchVersion:
+    Type: String
+    MinLength: 1
+    AllowedPattern: '(?!null$)\S+'
+  DispatchScheduleState:
+    Type: String
+    AllowedValues: [DISABLED, ENABLED]
+    Default: DISABLED
 
 Conditions:
   WorkerTaskEnabled: !Equals [!Ref UseWorkerTask, 'true']
@@ -183,6 +206,14 @@ Resources:
                 Resource:
                   - !Sub '${WorkerArtifactBucket.Arn}/audio/*'
                   - !Sub '${WorkerArtifactBucket.Arn}/transcripts/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt WorkerArtifactBucket.Arn
+                Condition:
+                  StringLike:
+                    's3:prefix':
+                      - 'audio/*'
+                      - 'transcripts/*'
 
   WorkerExecutionRole:
     Type: AWS::IAM::Role
@@ -224,6 +255,7 @@ Resources:
     Type: AWS::ECS::TaskDefinition
     Condition: WorkerTaskEnabled
     Properties:
+      Family: !Ref WorkerTaskFamily
       RequiresCompatibilities:
         - FARGATE
       NetworkMode: awsvpc
@@ -269,6 +301,97 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: worker
 
+  DispatchLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: WorkerTaskEnabled
+    Properties:
+      LogGroupName: /aws/lambda/tldw-worker-dispatch
+      RetentionInDays: 14
+
+  DispatchRole:
+    Type: AWS::IAM::Role
+    Condition: WorkerTaskEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DispatchWorker
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${DispatchLogGroup}:log-stream:*
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Scan]
+                Resource: !Ref JobsTableArn
+              # 🔒 Keep IAM stable across releases. Only the function environment pins the revision.
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${WorkerTaskFamily}:*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt WorkerCluster.Arn
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${WorkerCluster}/*
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt WorkerCluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt WorkerRole.Arn
+                  - !GetAtt WorkerExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+
+  DispatchFunction:
+    Type: AWS::Lambda::Function
+    Condition: WorkerTaskEnabled
+    Properties:
+      FunctionName: tldw-worker-dispatch
+      Runtime: python3.14
+      Handler: dispatch.handler
+      Timeout: 60
+      Role: !GetAtt DispatchRole.Arn
+      Code:
+        S3Bucket: !Ref DispatchBucket
+        S3Key: !Ref DispatchKey
+        S3ObjectVersion: !Ref DispatchVersion
+      Environment:
+        Variables:
+          AWS_JOBS_TABLE: !Select [1, !Split ['/', !Ref JobsTableArn]]
+          WORKER_CLUSTER_ARN: !GetAtt WorkerCluster.Arn
+          WORKER_TASK_DEFINITION_ARN: !Ref WorkerTaskDefinition
+          WORKER_SECURITY_GROUP: !GetAtt WorkerSecurityGroup.GroupId
+          WORKER_SUBNETS: !Join [',', !Ref WorkerSubnets]
+
+  DispatchRule:
+    Type: AWS::Events::Rule
+    Condition: WorkerTaskEnabled
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      State: !Ref DispatchScheduleState
+      Targets:
+        - Arn: !GetAtt DispatchFunction.Arn
+          Id: WorkerDispatch
+
+  DispatchInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: WorkerTaskEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DispatchFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DispatchRule.Arn
+
 Outputs:
   ClusterArn:
     Value: !GetAtt WorkerCluster.Arn
@@ -290,3 +413,12 @@ Outputs:
   WorkerExecutionRoleArn:
     Condition: WorkerTaskEnabled
     Value: !GetAtt WorkerExecutionRole.Arn
+  DispatchFunctionName:
+    Condition: WorkerTaskEnabled
+    Value: !Ref DispatchFunction
+  DispatchRuleName:
+    Condition: WorkerTaskEnabled
+    Value: !Ref DispatchRule
+  DispatchRoleArn:
+    Condition: WorkerTaskEnabled
+    Value: !GetAtt DispatchRole.Arn

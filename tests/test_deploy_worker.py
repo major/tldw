@@ -3,7 +3,7 @@
 import importlib
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -11,7 +11,17 @@ DIGEST = "sha256:" + "a" * 64
 LEAF = "sha256:" + "b" * 64
 REVISION = "c" * 40
 ROLE = "arn:aws:iam::123456789012:role/worker-cfn"
-TEMPLATE = "Parameters:\n  VpcId: {Type: String}\n  WorkerImageDigest: {Type: String}\n"
+BUCKET = "tldw-bootstrap-artifacts"
+KEY = "intake/" + "d" * 64 + "/bundle.zip"
+VERSION = "new-version"
+TEMPLATE = """Parameters:
+  VpcId: {Type: String}
+  WorkerImageDigest: {Type: String}
+  DispatchBucket: {Type: String}
+  DispatchKey: {Type: String}
+  DispatchVersion: {Type: String}
+  DispatchScheduleState: {Type: String}
+"""
 
 
 @pytest.fixture
@@ -21,14 +31,25 @@ def deploy_worker(monkeypatch):
     return importlib.import_module("deploy_worker")
 
 
-def existing_stack():
-    """Return a client with an existing worker stack and a live VPC parameter."""
+def existing_stack(*, bucket=BUCKET, key=KEY, version=VERSION):
+    """Return the migrated worker and the intake stack's pinned release."""
     cfn = Mock()
-    cfn.describe_stacks.return_value = {"Stacks": [{"Parameters": [
+    worker = [
         {"ParameterKey": "VpcId", "ParameterValue": "vpc-live"},
         {"ParameterKey": "WorkerImageDigest", "ParameterValue": DIGEST},
-    ]}]}
-    return cfn
+        {"ParameterKey": "DispatchBucket", "ParameterValue": BUCKET},
+        {"ParameterKey": "DispatchKey", "ParameterValue": "old-key"},
+        {"ParameterKey": "DispatchVersion", "ParameterValue": "old-version"},
+        {"ParameterKey": "DispatchScheduleState", "ParameterValue": "ENABLED"},
+    ]
+    intake = [
+        {"ParameterKey": name, "ParameterValue": value}
+        for name, value in {"CodeBucket": bucket, "CodeKey": key, "CodeVersion": version}.items()
+        if value is not None
+    ]
+    stacks = {"tldw-worker": worker, "tldw-intake": intake}
+    cfn.describe_stacks.side_effect = lambda *, StackName: {"Stacks": [{"Parameters": stacks[StackName]}]}
+    return cfn, worker
 
 
 @pytest.mark.parametrize(("digest", "role", "missing"), [
@@ -39,12 +60,9 @@ def existing_stack():
 ])
 def test_digest_and_preconditions(deploy_worker, digest, role, missing):
     """Invalid inputs or absent template parameters must prevent any update."""
-    cfn = existing_stack()
+    cfn, worker = existing_stack()
     if missing:
-        cfn.describe_stacks.return_value["Stacks"][0]["Parameters"] = [
-            item for item in cfn.describe_stacks.return_value["Stacks"][0]["Parameters"]
-            if item["ParameterKey"] != missing
-        ]
+        worker[:] = [item for item in worker if item["ParameterKey"] != missing]
 
     with pytest.raises(deploy_worker.DeploymentError):
         deploy_worker.update_stack(cfn, TEMPLATE, digest, role)
@@ -55,18 +73,48 @@ def test_digest_and_preconditions(deploy_worker, digest, role, missing):
         cfn.describe_stacks.assert_not_called()
 
 
-def test_preserves_params(deploy_worker):
-    """Submit the checked-in template with only the published digest changed."""
-    cfn = existing_stack()
+@pytest.mark.parametrize("invalid", [
+    {"bucket": "unexpected-bucket"},
+    {"bucket": None},
+    {"key": "intake/latest/bundle.zip"},
+    {"key": None},
+    {"version": "null"},
+    {"version": ""},
+    {"version": None},
+])
+def test_reject_invalid_dispatch_artifact(deploy_worker, invalid, capsys):
+    """Reject unusable intake coordinates before submitting any update."""
+    cfn, _ = existing_stack(**invalid)
+
+    with pytest.raises(deploy_worker.DeploymentError) as error:
+        deploy_worker.update_stack(cfn, TEMPLATE, LEAF, ROLE)
+
+    cfn.update_stack.assert_not_called()
+    cfn.get_waiter.assert_not_called()
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+    assert "unexpected-bucket" not in str(error.value)
+
+
+def test_releases_current_intake_bundle_preserves_schedule(deploy_worker):
+    """Release the pinned intake bundle and digest without changing the schedule."""
+    cfn, _ = existing_stack()
 
     deploy_worker.update_stack(cfn, TEMPLATE, LEAF, ROLE)
 
+    assert cfn.describe_stacks.call_args_list == [
+        call(StackName="tldw-worker"), call(StackName="tldw-intake"),
+    ]
     cfn.update_stack.assert_called_once_with(
         StackName="tldw-worker", TemplateBody=TEMPLATE, RoleARN=ROLE,
         Capabilities=["CAPABILITY_IAM"],
         Parameters=[
             {"ParameterKey": "VpcId", "UsePreviousValue": True},
             {"ParameterKey": "WorkerImageDigest", "ParameterValue": LEAF},
+            {"ParameterKey": "DispatchBucket", "ParameterValue": BUCKET},
+            {"ParameterKey": "DispatchKey", "ParameterValue": KEY},
+            {"ParameterKey": "DispatchVersion", "ParameterValue": VERSION},
+            {"ParameterKey": "DispatchScheduleState", "UsePreviousValue": True},
         ],
     )
     cfn.get_waiter.assert_called_once_with("stack_update_complete")
@@ -81,7 +129,7 @@ def test_preserves_params(deploy_worker):
 ])
 def test_empty_and_failed_update(deploy_worker, code, message, ignored):
     """Suppress only the exact update response and propagate waiter failures."""
-    cfn = existing_stack()
+    cfn, _ = existing_stack()
     error = RuntimeError("AWS failure")
     if code:
         vars(error)["response"] = {"Error": {"Code": code, "Message": message}}

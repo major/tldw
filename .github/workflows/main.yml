@@ -180,12 +180,14 @@ jobs:
           # 📦 Run outside the checkout so test fixtures cannot import unpackaged handlers.
           mkdir "$runtime_dir/tests"
           cp tests/test_aws_intake.py tests/test_aws_renewal.py \
-            tests/test_websub_request.py tests/test_aws_capture.py "$runtime_dir/tests/"
+            tests/test_websub_request.py tests/test_aws_capture.py \
+            tests/test_worker_dispatch.py "$runtime_dir/tests/"
           cd "$runtime_dir"
           PYTHONPATH="$runtime_dir/bundle" \
             uv run --isolated --no-project --python 3.14 --with pytest==9.2.0 \
             python -m pytest --noconftest -c /dev/null tests/test_aws_intake.py \
-            tests/test_aws_renewal.py tests/test_websub_request.py tests/test_aws_capture.py
+            tests/test_aws_renewal.py tests/test_websub_request.py tests/test_aws_capture.py \
+            tests/test_worker_dispatch.py
 
   deploy-aws:
     name: Deploy AWS production intake

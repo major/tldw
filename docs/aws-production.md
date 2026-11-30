@@ -1,6 +1,6 @@
 # AWS production intake runbook
 
-Production intake is the existing `tldw-intake` CloudFormation stack in `us-east-1`. The public callback handles WebSub verification and puts signed YouTube notifications on SQS. A private scheduled Lambda renews managed subscriptions using verified lease state. Capture consumes SQS records and stores deduplicated jobs in DynamoDB, keyed by `video_id`, with no TTL. This stack does not run a worker or send to Discord. Reconcile captured jobs against legacy processing and delivery records before enabling any sender.
+Production intake is the existing `tldw-intake` CloudFormation stack in `us-east-1`. The public callback handles WebSub verification and puts signed YouTube notifications on SQS. A private scheduled Lambda renews managed subscriptions using verified lease state. Capture consumes SQS records and stores deduplicated jobs in DynamoDB, keyed by `video_id`, with no TTL. The intake stack does not process jobs or send to Discord. The [dedicated AWS worker stack](aws-worker.md) provides the optional Fargate worker. Reconcile captured jobs against legacy processing and delivery records before enabling any sender.
 
 ## Admin setup
 
@@ -14,7 +14,7 @@ Production intake is the existing `tldw-intake` CloudFormation stack in `us-east
 ## Deploy and roll back
 
 - The [workflow](../.github/workflows/main.yml) validates pull requests and merge-queue builds without production AWS credentials. After checks pass on `main`, the production job builds a deterministic ZIP containing only `callback.py`, `renewal.py`, `websub_request.py`, `capture.py`, and `tldw/feed.py` (no `tldw/__init__.py`). It publishes a versioned S3 artifact and pins the stack to its bucket, key, and object version, not an unversioned `latest` pointer.
-- CI updates only the existing `tldw-intake` stack in `us-east-1` for approved code and configuration changes. Preserve the live `ChannelIds`, `ManagedChannelIds`, `RenewalScheduleState`, and `CaptureEnabled` values rather than resetting them to defaults. Handle IAM or resource expansion as a separate admin change. The CloudFormation execution role passed on an approved update stays associated with the stack; omitting the role on a later update does not restore admin permissions. For admin work requiring more access, explicitly choose an approved execution role.
+- The CI intake deployment updates only the existing `tldw-intake` stack in `us-east-1` for approved code and configuration changes. Preserve the live `ChannelIds`, `ManagedChannelIds`, `RenewalScheduleState`, and `CaptureEnabled` values rather than resetting them to defaults. Handle IAM or resource expansion as a separate admin change. The CloudFormation execution role passed on an approved update stays associated with the stack; omitting the role on a later update does not restore admin permissions. For admin work requiring more access, explicitly choose an approved execution role.
 - Record the deployed bucket, key, and object version. If a release regresses, merge a revert PR that restores the previous code or configuration and pins the previous known-good artifact in the approved stack update. Verify the resulting stack status and artifact version. A code rollback does not undo captured jobs.
 
 ## Monitor and recover

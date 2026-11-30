@@ -14,6 +14,7 @@ BOOTSTRAP_STACK = "tldw-bootstrap"
 SOURCES = {
     "callback.py": "infra/aws/intake/callback.py",
     "capture.py": "infra/aws/intake/capture.py",
+    "dispatch.py": "infra/aws/worker/dispatch.py",
     "renewal.py": "infra/aws/intake/renewal.py",
     "tldw/feed.py": "src/tldw/feed.py",
     "websub_request.py": "infra/aws/intake/websub_request.py",

@@ -25,6 +25,7 @@ def test_deterministic_bundle(deploy, tmp_path):
         "infra/aws/intake/capture.py",
         "infra/aws/intake/renewal.py",
         "infra/aws/intake/websub_request.py",
+        "infra/aws/worker/dispatch.py",
         "src/tldw/feed.py",
     ):
         path = tmp_path / source

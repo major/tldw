@@ -394,7 +394,7 @@ Resources:
       Action: lambda:InvokeFunction
       FunctionName: !Ref DispatchFunction
       Principal: events.amazonaws.com
-      SourceArn: !GetAtt DispatchRule.Arn
+      SourceArn: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${DispatchRule}'
 
 Outputs:
   ClusterArn:

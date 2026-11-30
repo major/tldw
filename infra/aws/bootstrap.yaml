@@ -58,7 +58,29 @@ Resources:
                   - ecr:UploadLayerPart
                 Resource: !GetAtt WorkerRepository.Arn
 
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
 Outputs:
+  ArtifactBucketName:
+    Value: !Ref ArtifactBucket
   WorkerRepositoryUri:
     Value: !GetAtt WorkerRepository.RepositoryUri
   GitHubPublisherRoleArn:

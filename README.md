@@ -6,6 +6,8 @@
 
 YouTube still exposes a WebSub-style push endpoint for channel uploads. Polling the RSS feed works, but it is wasteful at idle and laggy when busy. Subscribing is one POST per channel, then notifications stream in. `tldw` does the subscribe, the verify handshake, and the renewal so you do not have to read the spec. :sparkles:
 
+For production WebSub intake on AWS, see the [AWS production runbook](docs/aws-production.md).
+
 ## Install :package:
 
 ```bash

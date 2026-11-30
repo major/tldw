@@ -51,6 +51,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -86,8 +88,13 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  deploy-homehosted:
+    needs: container
+    # Set the repository variable TLDW_ENABLE_HOMEHOSTED_DEPLOY to 'true' to opt in.
+    if: github.ref == 'refs/heads/main' && vars.TLDW_ENABLE_HOMEHOSTED_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    steps:
       - name: Check homehosted token
-        if: github.ref == 'refs/heads/main'
         env:
           HOMEHOSTED_PAT: ${{ secrets.HOMEHOSTED_PAT }}
         run: |
@@ -97,7 +104,6 @@ jobs:
           fi
 
       - name: Checkout homehosted repository
-        if: github.ref == 'refs/heads/main'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: major/homehosted
@@ -105,17 +111,15 @@ jobs:
           path: homehosted
 
       - name: Configure git
-        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Update deployment manifest
-        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ needs.container.outputs.digest }}
         run: |
           MANIFEST="apps/tldw/helm/helmrelease.yaml"
           if [ ! -f "$MANIFEST" ]; then
@@ -125,10 +129,9 @@ jobs:
           sed -i -E "s|tag: latest@sha256:[a-f0-9]{64}|tag: latest@${DIGEST}|g" "$MANIFEST"
 
       - name: Commit and push changes
-        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ needs.container.outputs.digest }}
         run: |
           MANIFEST="apps/tldw/helm/helmrelease.yaml"
           if [ ! -f "$MANIFEST" ]; then

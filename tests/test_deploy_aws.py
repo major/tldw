@@ -4,7 +4,7 @@ import hashlib
 import importlib
 import io
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from zipfile import ZipFile
 
 import pytest
@@ -58,40 +58,47 @@ class S3Error(Exception):
 
 
 @pytest.mark.parametrize(
-    ("head", "uploaded", "expected"),
+    ("upload", "head", "expected"),
     [
-        ({"VersionId": "existing"}, None, "existing"),
-        (S3Error("404"), "new", "new"),
-        (S3Error("404"), "null", None),
+        ({"VersionId": "new"}, None, "new"),
         ({"VersionId": "null"}, None, None),
         ({}, None, None),
+        (S3Error("PreconditionFailed"), {"VersionId": "existing"}, "existing"),
+        (S3Error("412"), {"VersionId": "existing"}, "existing"),
+        (S3Error("412"), {"VersionId": "null"}, None),
+        (S3Error("412"), {}, None),
+        (S3Error("412"), S3Error("403"), None),
         (S3Error("403"), None, None),
+        (S3Error("409"), None, None),
     ],
 )
-def test_artifact_version_selection(deploy, head, uploaded, expected):
-    """Reuse versions, never overwrite, and fail closed on invalid versions."""
+def test_artifact_version_selection(deploy, upload, head, expected):
+    """Publish without ListBucket and read existing versions only after a 412."""
     s3 = Mock()
-    if isinstance(head, Exception):
-        s3.head_object.side_effect = head
-    else:
-        s3.head_object.return_value = head
-    s3.put_object.return_value = {"VersionId": uploaded}
+    for operation, response in (
+        (s3.put_object, upload),
+        (s3.head_object, S3Error("403") if head is None else head),
+    ):
+        if isinstance(response, Exception):
+            operation.side_effect = response
+        else:
+            operation.return_value = response
     bundle = b"bundle"
     key = f"intake/{hashlib.sha256(bundle).hexdigest()}/bundle.zip"
 
     if expected is None:
-        with pytest.raises((deploy.DeploymentError, S3Error)):
+        error = head if head is not None else upload
+        with pytest.raises(S3Error if isinstance(error, S3Error) else deploy.DeploymentError) as exc:
             deploy.publish_bundle(s3, "bucket", bundle)
+        if isinstance(error, S3Error):
+            assert exc.value is error
     else:
         assert deploy.publish_bundle(s3, "bucket", bundle) == (key, expected)
 
-    s3.head_object.assert_called_once_with(Bucket="bucket", Key=key)
-    if uploaded is None:
-        s3.put_object.assert_not_called()
-    else:
-        s3.put_object.assert_called_once_with(
-            Bucket="bucket", Key=key, Body=bundle, IfNoneMatch="*"
-        )
+    calls = [call.put_object(Bucket="bucket", Key=key, Body=bundle, IfNoneMatch="*")]
+    if head is not None:
+        calls.append(call.head_object(Bucket="bucket", Key=key))
+    assert s3.mock_calls == calls
 
 
 def stack(bucket="bucket", missing_param=None, missing_output=None, changed_output=None):

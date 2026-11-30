@@ -45,20 +45,15 @@ def _error_fields(error: Exception) -> dict[str, str]:
 
 
 def publish_bundle(s3: Any, bucket: str, bundle: bytes) -> tuple[str, str]:
-    """Reuse the current version or conditionally publish a new object."""
+    """Conditionally publish a new object or reuse its current version."""
     key = f"intake/{hashlib.sha256(bundle).hexdigest()}/bundle.zip"
     try:
-        result = s3.head_object(Bucket=bucket, Key=key)
+        result = s3.put_object(Bucket=bucket, Key=key, Body=bundle, IfNoneMatch="*")
     except Exception as error:
-        if _error_fields(error).get("Code") not in {"404", "NotFound", "NoSuchKey"}:
+        if _error_fields(error).get("Code") not in {"412", "PreconditionFailed"}:
             raise
-        try:
-            result = s3.put_object(Bucket=bucket, Key=key, Body=bundle, IfNoneMatch="*")
-        except Exception as upload_error:
-            if _error_fields(upload_error).get("Code") not in {"412", "PreconditionFailed"}:
-                raise
-            # 🔒 Another writer published this content first. Never overwrite it.
-            result = s3.head_object(Bucket=bucket, Key=key)
+        # 🔒 Without ListBucket, a HEAD for a missing key can return 403.
+        result = s3.head_object(Bucket=bucket, Key=key)
     version = result.get("VersionId")
     if not version or version == "null":
         raise DeploymentError("The artifact does not have a non-null S3 version.")

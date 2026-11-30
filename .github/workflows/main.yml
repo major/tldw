@@ -26,7 +26,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Check out
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -164,12 +163,29 @@ jobs:
         run: uv tool run --python 3.14 --from cfn-lint==1.61.0 cfn-lint --regions us-east-1 --template infra/aws/*.yaml
 
       - name: Test on the Lambda runtime
-        env:
-          PYTHONPATH: src
         run: |
-          uv run --no-project --python 3.14 --with pytest==9.2.0 --with boto3==1.42.39 \
-            pytest -c /dev/null tests/test_aws_intake.py tests/test_aws_renewal.py \
-            tests/test_websub_request.py tests/test_aws_capture.py
+          runtime_dir=$(mktemp -d "$RUNNER_TEMP/tldw-runtime.XXXXXX")
+          uv run --isolated --no-project --python 3.14 python - "$runtime_dir/bundle" <<'PY'
+          import io
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          from scripts.deploy_aws import build_bundle
+
+          with ZipFile(io.BytesIO(build_bundle(Path.cwd()))) as archive:
+              archive.extractall(sys.argv[1])
+          PY
+
+          # 📦 Run outside the checkout so test fixtures cannot import unpackaged handlers.
+          mkdir "$runtime_dir/tests"
+          cp tests/test_aws_intake.py tests/test_aws_renewal.py \
+            tests/test_websub_request.py tests/test_aws_capture.py "$runtime_dir/tests/"
+          cd "$runtime_dir"
+          PYTHONPATH="$runtime_dir/bundle" \
+            uv run --isolated --no-project --python 3.14 --with pytest==9.2.0 \
+            python -m pytest --noconftest -c /dev/null tests/test_aws_intake.py \
+            tests/test_aws_renewal.py tests/test_websub_request.py tests/test_aws_capture.py
 
   deploy-aws:
     name: Deploy AWS production intake

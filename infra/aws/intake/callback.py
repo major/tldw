@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import time
 from functools import cache
 from typing import Any
 
@@ -18,6 +19,8 @@ _TOPIC_PREFIX = "https://www.youtube.com/xml/feeds/videos.xml?channel_id="
 _MAX_BODY = 128 * 1024
 _MAX_ENCODED_BODY = 4 * ((_MAX_BODY + 2) // 3)
 _SIGNATURE = re.compile(r"sha1=([0-9a-fA-F]{40})")
+_VERIFY_KEY = re.compile(r"[0-9a-f]{64}")
+_CHALLENGE = re.compile(r"[+\-./0-9=A-Z_a-z]{1,512}")
 
 
 @cache
@@ -30,26 +33,59 @@ def _client(service: str) -> Any:
 
 def _response(status: int, body: str = "") -> dict[str, Any]:
     """Build a plain-text Lambda URL v2 response."""
-    return {"statusCode": status, "headers": {"content-type": "text/plain"}, "body": body}
+    return {
+        "statusCode": status,
+        "headers": {"content-type": "text/plain", "x-content-type-options": "nosniff"},
+        "body": body,
+    }
 
 
-def _verify(params: dict[str, str]) -> dict[str, Any]:
-    """Echo the challenge only for an exact configured topic."""
+def _verify(params: dict[str, str], secret: bytes) -> dict[str, Any]:
+    """Echo a valid challenge only after consuming a matching operator intent."""
     mode = params.get("hub.mode")
-    challenge = params.get("hub.challenge")
-    if mode not in ("subscribe", "unsubscribe") or not challenge:
+    challenge = params.get("hub.challenge", "")
+    key = params.get("verify_key", "")
+    if (
+        mode not in ("subscribe", "unsubscribe")
+        or not _CHALLENGE.fullmatch(challenge)
+        or not _VERIFY_KEY.fullmatch(key)
+    ):
         return _response(404)
 
     topic = params.get("hub.topic")
-    for entry in os.environ.get("CHANNEL_IDS", "").split(","):
-        channel = entry.strip()
-        if channel and topic == _TOPIC_PREFIX + channel:
-            _LOGGER.info(json.dumps({"event": "verification", "channel": channel, "mode": mode}))
-            return _response(200, challenge)
-    return _response(404)
+    channels = (entry.strip() for entry in os.environ.get("CHANNEL_IDS", "").split(","))
+    channel = next((entry for entry in channels if entry and topic == _TOPIC_PREFIX + entry), None)
+    if channel is None:
+        return _response(404)
+
+    expected = hmac.digest(secret, f"verify:{channel}".encode("utf-8"), "sha256")
+    if not hmac.compare_digest(expected, bytes.fromhex(key)):
+        return _response(404)
+
+    try:
+        intents = _client("dynamodb")
+        try:
+            intents.delete_item(
+                TableName=os.environ["PENDING_INTENTS_TABLE"],
+                Key={"channel_id": {"S": channel}},
+                ConditionExpression="#mode = :mode AND expires_at > :now",
+                ExpressionAttributeNames={"#mode": "mode"},
+                ExpressionAttributeValues={
+                    ":mode": {"S": mode},
+                    ":now": {"N": str(int(time.time()))},
+                },
+            )
+        except intents.exceptions.ConditionalCheckFailedException:
+            return _response(404)
+    except Exception:
+        _LOGGER.warning("verification intent delete failed")
+        return _response(503)
+
+    _LOGGER.info(json.dumps({"event": "verification", "channel": channel, "mode": mode}))
+    return _response(200, challenge)
 
 
-def _deliver(event: dict[str, Any]) -> dict[str, Any]:
+def _deliver(event: dict[str, Any], secret: bytes) -> dict[str, Any]:
     """Bound, authenticate, and durably enqueue a delivery before acknowledging it."""
     body = event.get("body") or ""
     encoded = event.get("isBase64Encoded", False)
@@ -74,14 +110,7 @@ def _deliver(event: dict[str, Any]) -> dict[str, Any]:
     if not match:
         return _response(403)
 
-    try:
-        secret = _client("secretsmanager").get_secret_value(
-            SecretId=os.environ["HUB_SECRET_ARN"]
-        )["SecretString"]
-        expected = hmac.digest(secret.encode("utf-8"), raw, hashlib.sha1)
-    except Exception:
-        _LOGGER.warning("secret retrieval failed")
-        return _response(503)
+    expected = hmac.digest(secret, raw, hashlib.sha1)
     if not hmac.compare_digest(expected, bytes.fromhex(match[1])):
         return _response(403)
 
@@ -99,8 +128,12 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     if event.get("rawPath") != _PATH:
         return _response(404)
     method = event["requestContext"]["http"]["method"]
+    if method not in ("GET", "POST"):
+        return _response(405)
+    secret = os.environ.get("HUB_SECRET")
+    if not secret:
+        return _response(503)
+    secret_bytes = secret.encode("utf-8")
     if method == "GET":
-        return _verify(event.get("queryStringParameters") or {})
-    if method == "POST":
-        return _deliver(event)
-    return _response(405)
+        return _verify(event.get("queryStringParameters") or {}, secret_bytes)
+    return _deliver(event, secret_bytes)

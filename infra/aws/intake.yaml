@@ -13,6 +13,8 @@ Parameters:
   CodeVersion:
     Type: String
     MinLength: 1
+    AllowedPattern: '(?!null$).+'
+    ConstraintDescription: Enter a non-null S3 object version ID.
     Description: S3 object version ID for the callback ZIP.
   ChannelIds:
     Type: String
@@ -39,6 +41,20 @@ Resources:
         ExcludePunctuation: true
         IncludeSpace: false
 
+  PendingIntents:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: channel_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: channel_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
   CallbackLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -64,8 +80,8 @@ Resources:
                 Action: sqs:SendMessage
                 Resource: !GetAtt IntakeQueue.Arn
               - Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref HubSecret
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt PendingIntents.Arn
               - Effect: Allow
                 Action:
                   - logs:CreateLogStream
@@ -89,7 +105,8 @@ Resources:
       Environment:
         Variables:
           CHANNEL_IDS: !Ref ChannelIds
-          HUB_SECRET_ARN: !Ref HubSecret
+          HUB_SECRET: !Sub '{{resolve:secretsmanager:${HubSecret}:SecretString}}'
+          PENDING_INTENTS_TABLE: !Ref PendingIntents
           QUEUE_URL: !Ref IntakeQueue
 
   CallbackFunctionUrl:
@@ -121,5 +138,7 @@ Outputs:
     Value: !Ref IntakeQueue
   HubSecretArn:
     Value: !Ref HubSecret
+  PendingIntentsTableName:
+    Value: !Ref PendingIntents
   CallbackLogGroupName:
     Value: !Ref CallbackLogGroup

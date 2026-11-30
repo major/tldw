@@ -240,8 +240,8 @@ def create_app(
             try:
                 app.state.queue = tldw_queue.open_store(settings.queue_file)
             except Exception:
-                # A malformed or unreadable queue file must not stop the app
-                # from starting; notifications then degrade to print-only.
+                # ⚠️ Keep the app running, but return 503 for callbacks
+                # that need to enqueue while the queue store is unavailable.
                 logger.exception(
                     "failed to open queue store at %s; continuing without it",
                     settings.queue_file,
@@ -327,14 +327,15 @@ def create_app(
 
     @app.post("/pubsub/callback")
     async def notify(request: Request) -> PlainTextResponse:
-        """Handle one hub delivery and print a line per new video.
+        """Store one hub delivery and print a line per newly stored video.
 
         The raw body is read once so the same bytes feed both the HMAC check
         and the parser. When a secret is configured the ``X-Hub-Signature``
         header must carry a matching ``sha1=`` digest, or the delivery is
         rejected with 403. A missing or malformed feed is logged and answered
         with 200 rather than an error: the hub retries failed deliveries, so
-        raising would only cause it to hammer the callback.
+        raising would only cause it to hammer the callback. Return 503 when
+        an eligible entry cannot be stored so the hub can retry.
 
         The handler stays async so the request body can be awaited without
         blocking the event loop.
@@ -403,31 +404,30 @@ def create_app(
                 entry for entry in entries if entry.channel_id in topics.by_channel
             ]
 
+        if not entries:
+            return PlainTextResponse(status_code=200)
+
         store = getattr(app.state, "queue", None)
+        if store is None:
+            logger.error("queue store unavailable for hub delivery")
+            return PlainTextResponse(status_code=503)
+
         for entry in entries:
-            if store is not None:
-                try:
-                    # The audio backend debounces the first download so YouTube's
-                    # pipeline has time to finish producing the audio track. A 0
-                    # here means "go immediately", which is what an operator who
-                    # set the delay to 0 wants.
-                    inserted = store.enqueue(
-                        entry,
-                        delay_seconds=settings.audio_download_delay_seconds,
-                        topic_id=topics.by_channel[entry.channel_id].topic_id
-                        if topics
-                        else "default",
-                    )
-                except Exception:
-                    # Best effort: the hub already got its 200, so a queue
-                    # failure must not turn into a 500 and an endless retry.
-                    # Treat the entry as shown so operators still see the video.
-                    logger.exception("queue enqueue failed for %s", entry.video_id)
-                    inserted = True
-            else:
-                # Without a store there is no way to detect duplicates, so
-                # every delivery is treated as new and printed.
-                inserted = True
+            try:
+                # The audio backend debounces the first download so YouTube's
+                # pipeline has time to finish producing the audio track. A 0
+                # here means "go immediately", which is what an operator who
+                # set the delay to 0 wants.
+                inserted = store.enqueue(
+                    entry,
+                    delay_seconds=settings.audio_download_delay_seconds,
+                    topic_id=topics.by_channel[entry.channel_id].topic_id
+                    if topics
+                    else "default",
+                )
+            except Exception:
+                logger.exception("queue enqueue failed for %s", entry.video_id)
+                return PlainTextResponse(status_code=503)
             if inserted:
                 print(format_video_line(entry), flush=True)
             else:

@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  On-demand Fargate network canary. To test one configured public YouTube
+  video, override only the network-canary container command with yt-dlp arguments.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  WorkerImageDigest:
+    Type: String
+    AllowedPattern: 'sha256:[0-9a-f]{64}'
+    ConstraintDescription: Must be sha256 followed by a colon and 64 lowercase hex digits.
+
+Resources:
+  WorkerCluster:
+    Type: AWS::ECS::Cluster
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS egress only for the worker network canary
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 14
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PullWorkerImageAndWriteCanaryLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/tldw-worker
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${WorkerLogGroup}:log-stream:canary/network-canary/*
+
+  NetworkCanaryTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: network-canary
+          Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.${AWS::URLSuffix}/tldw-worker@${WorkerImageDigest}
+          Essential: true
+          EntryPoint:
+            - yt-dlp
+          Command:
+            - '--version'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: canary
+
+Outputs:
+  ClusterArn:
+    Value: !GetAtt WorkerCluster.Arn
+  CanaryTaskDefinitionArn:
+    Value: !Ref NetworkCanaryTask
+  SecurityGroupId:
+    Value: !GetAtt WorkerSecurityGroup.GroupId
+  LogGroupName:
+    Value: !Ref WorkerLogGroup

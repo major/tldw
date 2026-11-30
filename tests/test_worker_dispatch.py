@@ -17,7 +17,9 @@ NOW = 1767355260
 @pytest.fixture
 def aws(monkeypatch):
     """Inject clients, a fixed clock, and Lambda configuration."""
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "infra/aws/worker"))
+    source = Path(__file__).resolve().parents[1] / "infra/aws/worker"
+    if source.is_dir():
+        monkeypatch.syspath_prepend(str(source))
     import dispatch  # ty: ignore[import-not-found]
 
     monkeypatch.setenv("AWS_JOBS_TABLE", "jobs")
@@ -61,6 +63,9 @@ def test_empty_and_paginated_scan(aws, has_due_job):
         "status = pending",
         "topic_id = default",
         f"next_attempt_at <= {NOW}",
+        "attribute_not_exists(terminal_state)",
+        "attribute_not_exists(legacy_terminal_state)",
+        "attribute_not_exists(send_intent)",
     }
     assert ecs.run_task.call_count == int(has_due_job)
     assert {call[0] for call in db.mock_calls} <= {"scan", "get_item"}

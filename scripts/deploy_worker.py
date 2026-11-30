@@ -12,8 +12,14 @@ from typing import Any
 import yaml
 
 STACK = "tldw-worker"
+INTAKE_STACK = "tldw-intake"
 REGION = "us-east-1"
 IMAGE_PARAMETER = "WorkerImageDigest"
+DISPATCH_PARAMETERS = {
+    "DispatchBucket": "CodeBucket",
+    "DispatchKey": "CodeKey",
+    "DispatchVersion": "CodeVersion",
+}
 NO_UPDATES = "No updates are to be performed."
 
 
@@ -97,27 +103,54 @@ def publish_image(
     return published
 
 
-def _stack_parameters(cfn: Any, template: str, role: str) -> list[str]:
-    """Require an executor and an existing stack with all template parameters."""
+def _read_parameters(cfn: Any, stack: str) -> dict[str, str]:
+    """Read release parameters from exactly one named existing stack."""
+    stacks = cfn.describe_stacks(StackName=stack)["Stacks"]
+    if len(stacks) != 1:
+        raise DeploymentError(f"Expected one existing stack named {stack}.")
+    return {entry["ParameterKey"]: entry["ParameterValue"] for entry in stacks[0].get("Parameters", [])}
+
+
+def _release_parameters(cfn: Any, template: str, role: str) -> tuple[list[str], dict[str, str]]:
+    """Check migration prerequisites and read the pinned intake bundle."""
     if not role.strip():
         raise DeploymentError("Set AWS_WORKER_CFN_ROLE_ARN to the CloudFormation executor ARN.")
     keys = list(yaml.load(template, Loader=yaml.BaseLoader).get("Parameters", {}))
-    if IMAGE_PARAMETER not in keys:
-        raise DeploymentError(f"Template does not declare {IMAGE_PARAMETER}.")
-    stacks = cfn.describe_stacks(StackName=STACK)["Stacks"]
-    if len(stacks) != 1:
-        raise DeploymentError(f"Expected one existing stack named {STACK}.")
-    live_keys = {entry["ParameterKey"] for entry in stacks[0].get("Parameters", [])}
-    missing = sorted(set(keys) - live_keys)
+    missing = sorted({IMAGE_PARAMETER, *DISPATCH_PARAMETERS}.difference(keys))
+    if missing:
+        raise DeploymentError(f"Missing template release parameters: {', '.join(missing)}.")
+    live = _read_parameters(cfn, STACK)
+    missing = sorted(set(keys) - live.keys())
     if missing:
         raise DeploymentError(f"Missing existing stack parameters: {', '.join(missing)}.")
-    return keys
+    intake = _read_parameters(cfn, INTAKE_STACK)
+    dispatch = {name: intake.get(source, "") for name, source in DISPATCH_PARAMETERS.items()}
+    version = dispatch["DispatchVersion"]
+    # 🔒 The migrated worker bucket is pinned by the administrator and the executor IAM policy.
+    if (
+        not dispatch["DispatchBucket"]
+        or dispatch["DispatchBucket"] != live["DispatchBucket"]
+        or not re.fullmatch(r"intake/[0-9a-f]{64}/bundle\.zip", dispatch["DispatchKey"])
+        or not version.strip()
+        or version.strip() == "null"
+    ):
+        raise DeploymentError("The intake stack does not reference a valid dispatcher bundle.")
+    return keys, dispatch
 
 
 def update_stack(cfn: Any, template: str, digest: str, role: str) -> None:
-    """Update the existing worker using its prior values for all other parameters."""
+    """Update the existing worker using its prior admin-managed parameters."""
     _require_digest(digest)
-    keys = _stack_parameters(cfn, template, role)
+    keys, dispatch = _release_parameters(cfn, template, role)
+    _submit_update(cfn, template, digest, role, keys, dispatch)
+
+
+def _submit_update(
+    cfn: Any, template: str, digest: str, role: str, keys: list[str], dispatch: dict[str, str],
+) -> None:
+    """Submit the checked dispatcher artifact and worker digest, then await completion."""
+    _require_digest(digest)
+    replacements = {IMAGE_PARAMETER: digest, **dispatch}
     try:
         cfn.update_stack(
             StackName=STACK,
@@ -125,7 +158,7 @@ def update_stack(cfn: Any, template: str, digest: str, role: str) -> None:
             RoleARN=role,
             Capabilities=["CAPABILITY_IAM"],
             Parameters=[
-                {"ParameterKey": key, "ParameterValue": digest} if key == IMAGE_PARAMETER
+                {"ParameterKey": key, "ParameterValue": replacements[key]} if key in replacements
                 else {"ParameterKey": key, "UsePreviousValue": True}
                 for key in keys
             ],
@@ -150,13 +183,13 @@ def main() -> int:
         template = (root / "infra/aws/worker.yaml").read_text(encoding="utf-8")
         role = os.environ.get("AWS_WORKER_CFN_ROLE_ARN", "")
         cfn = boto3.client("cloudformation", region_name=REGION)
-        _stack_parameters(cfn, template, role)
+        keys, dispatch = _release_parameters(cfn, template, role)
         digest = publish_image(
             boto3.client("ecr", region_name=REGION), os.environ["ECR_REGISTRY"],
             os.environ["GITHUB_REPOSITORY"], os.environ["SOURCE_DIGEST"], os.environ["GITHUB_SHA"],
         )
         print(f"Deploying {STACK}@{digest} in {REGION}")
-        update_stack(cfn, template, digest, role)
+        _submit_update(cfn, template, digest, role, keys, dispatch)
     except DeploymentError as error:
         print(f"Deployment failed: {error}", file=sys.stderr)
         return 1

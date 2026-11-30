@@ -17,7 +17,7 @@ _EVENT_TIME = re.compile(
 @cache
 def _client(service: str) -> Any:
     """Reuse clients provided by the Lambda runtime."""
-    import boto3  # ty: ignore[import-not-found]
+    import boto3
 
     return boto3.client(service)
 
@@ -40,7 +40,12 @@ def _has_due_job(db: Any, table: str) -> bool:
     request = {
         "TableName": table,
         "ConsistentRead": True,
-        "FilterExpression": "#status = :pending AND topic_id = :topic AND next_attempt_at <= :now",
+        "FilterExpression": (
+            "#status = :pending AND topic_id = :topic AND next_attempt_at <= :now "
+            "AND attribute_not_exists(terminal_state) "
+            "AND attribute_not_exists(legacy_terminal_state) "
+            "AND attribute_not_exists(send_intent)"
+        ),
         "ExpressionAttributeNames": {"#status": "status"},
         "ExpressionAttributeValues": {
             ":pending": {"S": "pending"},

@@ -128,8 +128,8 @@ def update_stack(cfn: Any, template: str, bucket: str, key: str, version: str, r
 
 def main() -> int:
     """Deploy using OIDC credentials and avoid logging AWS response bodies."""
-    import boto3  # ty: ignore[import-not-found]
-    from botocore.exceptions import BotoCoreError, ClientError  # ty: ignore[import-not-found]
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
 
     root = Path(__file__).resolve().parents[1]
     role = os.environ.get("AWS_CFN_EXECUTION_ROLE_ARN", "")

@@ -27,7 +27,7 @@ _LEASE_SECONDS = re.compile(r"[0-9]{1,10}")
 @cache
 def _client(service: str) -> Any:
     """Reuse a lazily created client from the Lambda runtime SDK."""
-    import boto3  # ty: ignore[import-not-found]
+    import boto3
 
     return boto3.client(service)
 

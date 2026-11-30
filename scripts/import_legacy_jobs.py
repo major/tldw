@@ -17,7 +17,7 @@ _TERMINAL = frozenset(TerminalState)
 
 def _client() -> Any:
     """Create the DynamoDB client only on apply."""
-    import boto3  # ty: ignore[import-not-found]
+    import boto3
 
     return boto3.client("dynamodb")
 

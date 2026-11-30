@@ -220,3 +220,55 @@ jobs:
         env:
           AWS_CFN_EXECUTION_ROLE_ARN: ${{ vars.AWS_CFN_EXECUTION_ROLE_ARN }}
         run: uv run --no-project --python 3.14 --with boto3==1.42.39 python scripts/deploy_aws.py
+
+  deploy-worker:
+    name: Deploy AWS production worker
+    needs: [container, aws-validation, deploy-aws]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: aws-production-worker
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Skopeo
+        run: |
+          python3 -m pip install --user --disable-pip-version-check "uv>=0.12.18"
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install --yes skopeo
+
+      - name: Log in to GHCR
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
+        with:
+          role-to-assume: ${{ vars.AWS_WORKER_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Publish image and update worker stack
+        env:
+          AWS_WORKER_CFN_ROLE_ARN: ${{ vars.AWS_WORKER_CFN_ROLE_ARN }}
+          SOURCE_DIGEST: ${{ needs.container.outputs.digest }}
+        run: |
+          set -o pipefail
+          account_id=$(aws sts get-caller-identity --query Account --output text)
+          export ECR_REGISTRY="${account_id}.dkr.ecr.us-east-1.amazonaws.com"
+          aws ecr get-login-password --region us-east-1 |
+            skopeo login --username AWS --password-stdin "$ECR_REGISTRY"
+          uv run --no-project --python 3.14 --with boto3==1.42.39 --with pyyaml==6.0.4 \
+            python scripts/deploy_worker.py

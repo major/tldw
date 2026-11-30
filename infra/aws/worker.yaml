@@ -206,6 +206,14 @@ Resources:
                 Resource:
                   - !Sub '${WorkerArtifactBucket.Arn}/audio/*'
                   - !Sub '${WorkerArtifactBucket.Arn}/transcripts/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt WorkerArtifactBucket.Arn
+                Condition:
+                  StringLike:
+                    's3:prefix':
+                      - 'audio/*'
+                      - 'transcripts/*'
 
   WorkerExecutionRole:
     Type: AWS::IAM::Role

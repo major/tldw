@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 
+from botocore.exceptions import ClientError
+
 from tldw.config import _OPENAI_AUDIO_FORMATS
 
 ArtifactKind = Literal["audio", "transcript"]
@@ -52,8 +54,38 @@ class ArtifactCache:
         with NamedTemporaryFile(dir=directory, delete=False) as temporary:
             staging = Path(temporary.name)
         try:
-            self._s3.download_file(self._bucket, key, str(staging))
+            try:
+                self._s3.download_file(self._bucket, key, str(staging))
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code")
+                status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in {"403", "AccessDenied"} or status == 403:
+                    try:
+                        missing = self._is_missing(key)
+                    except ClientError as listing_error:
+                        # 🔒 A listing error's 404 must not clear an object checkpoint.
+                        raise exc from listing_error
+                    if missing:
+                        raise ClientError(
+                            {"Error": {"Code": "NoSuchKey", "Message": key}},
+                            exc.operation_name,
+                        ) from exc
+                raise
             staging.replace(destination)
         finally:
             staging.unlink(missing_ok=True)
         return destination
+
+    def _is_missing(self, key: str) -> bool:
+        """Check the exact validated key with a single scoped listing."""
+        page = self._s3.list_objects_v2(Bucket=self._bucket, Prefix=key, MaxKeys=1)
+        contents = page.get("Contents", [])
+        if contents:
+            # 🔍 In a general-purpose bucket the exact prefix sorts before any suffix.
+            first_key = contents[0].get("Key")
+            return (
+                isinstance(first_key, str)
+                and first_key.startswith(key)
+                and first_key != key
+            )
+        return page.get("IsTruncated") is False

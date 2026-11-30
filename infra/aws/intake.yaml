@@ -92,7 +92,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub ${AWS::StackName}-callback
-      Runtime: python3.13
+      Runtime: python3.14
       Handler: callback.handler
       Architectures: [arm64]
       MemorySize: 128

@@ -12,6 +12,10 @@ Parameters:
     Type: String
   CaptureRoleArn:
     Type: String
+  IntakeQueueArn:
+    Type: String
+  RenewalSchedulerRoleArn:
+    Type: String
 
 Resources:
   ExecutionRole:
@@ -57,6 +61,7 @@ Resources:
                   - !Ref CallbackRoleArn
                   - !Ref RenewalRoleArn
                   - !Ref CaptureRoleArn
+                  - !Ref RenewalSchedulerRoleArn
               - Effect: Allow
                 Action: iam:PassRole
                 Resource:
@@ -66,6 +71,9 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: lambda.amazonaws.com
+              - Effect: Allow
+                Action: sqs:GetQueueAttributes
+                Resource: !Ref IntakeQueueArn
 
   DeployRole:
     Type: AWS::IAM::Role

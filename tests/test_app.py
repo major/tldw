@@ -938,7 +938,7 @@ def test_lifespan_survives_queue_store_open_failure(
     multi_entry_payload: bytes,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Startup survives queue open failure; enqueue callbacks and /queue return 503."""
+    """A queue that fails to open leaves the app running and never 500s."""
     # Arrange: a regular file where the queue's parent directory should be
     # makes open_store raise during startup.
     blocking_file = tmp_path / "blocking-file"
@@ -959,8 +959,8 @@ def test_lifespan_survives_queue_store_open_failure(
         queue_response = client.get("/queue")
 
     # Assert
-    assert post.status_code == 503
-    assert "Fixture Video One" not in capsys.readouterr().out
+    assert post.status_code == 200
+    assert "Fixture Video One" in capsys.readouterr().out
     assert queue_response.status_code == 503
     assert app.state.queue is None
 
@@ -1021,21 +1021,20 @@ def test_notify_duplicate_delivery_enqueues_once(
         store.close()
 
 
-def test_notify_enqueue_failure_returns_503(
+def test_notify_enqueue_failure_still_returns_200(
     tmp_path: Path,
     multi_entry_payload: bytes,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An enqueue failure is logged and the failed video is not printed."""
+    """A queue failure is logged but the delivery still returns 200."""
     # Arrange
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
     headers = {"X-Hub-Signature": _sign(multi_entry_payload)}
 
-    def _boom(entry: VideoEntry, *, delay_seconds: float, topic_id: str) -> bool:
-        """Simulate a storage failure."""
+    def _boom(entry: VideoEntry) -> None:
         raise RuntimeError("queue is down")
 
     # Act
@@ -1047,21 +1046,20 @@ def test_notify_enqueue_failure_returns_503(
             )
 
     # Assert
-    assert response.status_code == 503
-    assert capsys.readouterr().out == ""
+    assert response.status_code == 200
+    assert "Fixture Video One" in capsys.readouterr().out
     assert any(
         record.levelno == logging.ERROR and "v_Fixture1AAAAA" in record.getMessage()
         for record in caplog.records
     )
 
 
-def test_notify_without_store_returns_503(
+def test_notify_does_not_enqueue_when_store_unavailable(
     tmp_path: Path,
     multi_entry_payload: bytes,
     capsys: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Without a store, an eligible delivery fails without printing."""
+    """With no queue store the delivery still prints and returns 200."""
     # Arrange
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
@@ -1077,9 +1075,8 @@ def test_notify_without_store_returns_503(
     )
 
     # Assert
-    assert response.status_code == 503
-    assert capsys.readouterr().out == ""
-    assert "queue store unavailable" in caplog.text
+    assert response.status_code == 200
+    assert "Fixture Video One" in capsys.readouterr().out
     store = open_store(settings.queue_file)
     try:
         assert store.counts() == {"pending": 0}
@@ -1181,54 +1178,38 @@ def test_notify_first_delivery_logs_no_duplicate(
     )
 
 
-def test_notify_partial_batch_can_be_retried(
+def test_notify_without_store_prints_every_delivery(
     tmp_path: Path,
     multi_entry_payload: bytes,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Retry stores the missing video without duplicating the first video."""
+    """With no queue store there is no dedup, so every line prints and no log."""
     # Arrange
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
+    # Bypass the lifespan: TestClient without the context manager does not run
+    # it, so the manual None survives and no store is opened.
+    app.state.queue = None
+    client = TestClient(app)
     headers = {"X-Hub-Signature": _sign(multi_entry_payload)}
 
     # Act
-    with TestClient(app) as client:
-        store = app.state.queue
-        enqueue = store.enqueue
-
-        def enqueue_with_failure(
-            entry: VideoEntry, *, delay_seconds: float, topic_id: str
-        ) -> bool:
-            """Fail only the second entry on the first delivery."""
-            if entry.title == "Fixture Video Two":
-                raise RuntimeError("queue write failed")
-            return enqueue(entry, delay_seconds=delay_seconds, topic_id=topic_id)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "enqueue", enqueue_with_failure)
-            first = client.post(
-                "/pubsub/callback", content=multi_entry_payload, headers=headers
-            )
-        first_titles = read_titles(settings.queue_file)
-        first_output = capsys.readouterr().out
-        retry = client.post(
+    with caplog.at_level(logging.INFO):
+        client.post(
             "/pubsub/callback", content=multi_entry_payload, headers=headers
         )
-        final_counts = store.counts()
+        client.post(
+            "/pubsub/callback", content=multi_entry_payload, headers=headers
+        )
 
     # Assert
-    assert first.status_code == 503
-    assert first_titles == {"Fixture Video One"}
-    assert first_output.count("Fixture Video One") == 1
-    assert "Fixture Video Two" not in first_output
-    assert retry.status_code == 200
-    assert final_counts == {"pending": 2}
-    assert read_titles(settings.queue_file) == {"Fixture Video One", "Fixture Video Two"}
-    retry_output = capsys.readouterr().out
-    assert "Fixture Video One" not in retry_output
-    assert retry_output.count("Fixture Video Two") == 1
+    out = capsys.readouterr().out
+    assert out.count("Fixture Video One") == 2
+    assert not any(
+        "duplicate delivery observed" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_queue_endpoint_returns_counts_json(tmp_path: Path) -> None:

@@ -34,9 +34,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Protocol
 
 import httpx2
 
@@ -50,7 +49,6 @@ import httpx2
 lazy import openai
 lazy import pydantic_ai.exceptions
 
-from tldw.alerts import AlertStore, flush_failure_alert, record_failure
 from tldw.audio import (
     CompressError,
     DownloadResult,
@@ -59,15 +57,16 @@ from tldw.audio import (
 )
 from tldw.audio import compress_audio as audio_compress
 from tldw.audio import download_audio as audio_download
+from tldw.alerts import flush_failure_alert, record_failure
 from tldw.backoff import backoff_delay
 from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
 from tldw.llm import OpenAIAnalyzer, TakeawayAnalyzer, Takeaways
-from tldw.queue import QueueRecord, TerminalState
-from tldw.topics import TopicRegistry
+from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
+from tldw.topics import TopicRegistry
 
 __all__ = ["transcript_loop"]
 
@@ -105,44 +104,6 @@ TranscribeFn = Callable[..., Awaitable[str]]
 context lets the caller pass ``title`` and ``channel_name`` so the
 transcription prompt can be built from the entry metadata. Tests inject
 fakes via the same shape."""
-
-
-class WorkerStore(AlertStore, Protocol):
-    """Queue operations used by the transcript pipeline."""
-
-    def next_due(self, *, topic_ids: Collection[str] | None = None) -> QueueRecord | None:
-        """Find a due job."""
-        ...
-
-    def mark_attempt(self, video_id: str, *, now: float | None = None) -> None:
-        """Count an attempt."""
-        ...
-
-    def mark_llm_attempt(self, video_id: str) -> None:
-        """Count an LLM attempt."""
-        ...
-
-    def reschedule(
-        self,
-        video_id: str,
-        *,
-        next_attempt_at: float | None = None,
-        transcript_path: str | None = None,
-        audio_path: str | None = None,
-        rate_limit_streak: int | None = None,
-    ) -> None:
-        """Update the schedule or checkpoints."""
-        ...
-
-    def clear_audio_path(self, video_id: str) -> None:
-        """Clear the audio checkpoint."""
-        ...
-
-    def mark_terminal(
-        self, video_id: str, state: TerminalState, *, detail: str | None = None
-    ) -> None:
-        """Resolve a job."""
-        ...
 
 
 def _default_analyze_factory(
@@ -186,10 +147,9 @@ def _default_transcribe_factory(settings: Settings) -> TranscribeFn:
 
 async def transcript_loop(
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     client: httpx2.AsyncClient,
     *,
-    once: bool = False,
     sleep: SleepFn = asyncio.sleep,
     send: SendFn = discord_send,
     send_embeds: SendEmbedsFn = discord_send_embeds,
@@ -199,15 +159,12 @@ async def transcript_loop(
     transcribe: TranscribeFn | None = None,
     registry: TopicRegistry | None = None,
 ) -> None:
-    """Drain the queue until cancelled, or run one tick with ``once=True``.
+    """Drain the queue forever, one record at a time, until cancelled.
 
     Mirrors the lifecycle of ``_renewal_loop`` in app.py: it returns immediately
     when the pipeline is not configured, then runs forever in a ``while True``,
     catching and logging per-record exceptions so a single bad record never
     kills the loop.
-
-    A single tick handles at most one due record and one alert, without
-    sleeping between iterations. Queue read failures propagate in this mode.
 
     The default ``send`` and ``send_embeds`` are the real modules; tests inject
     fakes through the keyword arguments. The default ``sleep`` is
@@ -251,7 +208,6 @@ async def transcript_loop(
         store,
         client,
         settings,
-        once=once,
         sleep=sleep,
         download_audio=download_audio,
         compress_audio=compress_audio,
@@ -265,11 +221,10 @@ async def transcript_loop(
 
 
 async def _run_loop(
-    store: WorkerStore,
+    store: QueueStore,
     client: httpx2.AsyncClient,
     settings: Settings,
     *,
-    once: bool = False,
     sleep: SleepFn,
     download_audio: DownloadAudioFn,
     compress_audio: CompressAudioFn,
@@ -283,10 +238,10 @@ async def _run_loop(
     """Run the serial drain loop.
 
     Each iteration pulls the oldest due record from the supplied store and hands
-    it to ``_process_record_audio`` with the shared seams, then checks for an
-    alert. In daemon mode, the loop sleeps after the tick or after a queue read
-    failure. In once mode, it exits after the tick or raises on a read failure.
-    A per-record exception is logged without stopping alert delivery.
+    it to ``_process_record_audio`` with the shared seams, then sleeps the
+    per-record pacing. An empty queue sleeps the long empty-queue interval. A
+    per-record exception is logged and the loop moves on, so one bad record can
+    never kill the worker.
     """
     next_alert_attempt_at = 0.0
     cooldowns: dict[str, float] = {}
@@ -300,8 +255,6 @@ async def _run_loop(
         try:
             record = store.next_due(topic_ids=drainable)
         except Exception:
-            if once:
-                raise
             logger.exception("queue next_due raised")
             await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
             continue
@@ -353,8 +306,6 @@ async def _run_loop(
         elif time.monotonic() >= next_alert_attempt_at:
             if not await flush_failure_alert(settings, store, client):
                 next_alert_attempt_at = time.monotonic() + 60.0
-        if once:
-            return
         await sleep(
             DEFAULT_EMPTY_QUEUE_SLEEP if record is None else DEFAULT_RECORD_PACING
         )
@@ -384,7 +335,7 @@ def first_lines(text: str, n: int) -> list[str]:
 async def _process_record_audio(
     record: QueueRecord,
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     client: httpx2.AsyncClient,
     *,
     download_audio: DownloadAudioFn,
@@ -540,7 +491,7 @@ async def _process_record_audio(
 async def _download_stage(
     record: QueueRecord,
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     *,
     download_audio: DownloadAudioFn,
     now: float,
@@ -691,7 +642,7 @@ async def _compress_stage(
     raw: Path,
     record: QueueRecord,
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     *,
     compress_audio: CompressAudioFn,
     now: float,
@@ -750,7 +701,7 @@ async def _transcribe_stage(
     compressed: Path,
     record: QueueRecord,
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     *,
     transcribe: TranscribeFn,
     now: float,
@@ -908,7 +859,7 @@ async def _llm_and_send_stage(
     text: str,
     record: QueueRecord,
     settings: Settings,
-    store: WorkerStore,
+    store: QueueStore,
     client: httpx2.AsyncClient,
     *,
     analyze: AnalyzeFn,

@@ -5,51 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Collection
 from datetime import UTC, datetime
-from typing import Protocol
 
 import httpx2
 
 from tldw import discord
 from tldw.config import Settings
-from tldw.queue import FailureAlert, QueueRecord
+from tldw.queue import QueueRecord, QueueStore
 from tldw.topics import TopicRegistry
 
 logger = logging.getLogger(__name__)
 
 
-class AlertStore(Protocol):
-    """Storage operations used by failure alert delivery."""
-
-    def enqueue_failure_alert(
-        self,
-        video_id: str,
-        stage: str,
-        reason: str,
-        retrying: bool,
-        *,
-        now: float | None = None,
-    ) -> None:
-        """Persist a new alert."""
-        ...
-
-    def next_failure_alert(
-        self, *, topic_ids: Collection[str] | None = None
-    ) -> FailureAlert | None:
-        """Find an unsent alert."""
-        ...
-
-    def mark_failure_alert_sent(
-        self, video_id: str, stage: str, *, now: float | None = None
-    ) -> None:
-        """Record successful delivery."""
-        ...
-
-
 def record_failure(
     settings: Settings,
-    store: AlertStore,
+    store: QueueStore,
     record: QueueRecord,
     stage: str,
     reason: str,
@@ -73,7 +43,7 @@ def record_failure(
 
 async def flush_failure_alert(
     settings: Settings,
-    store: AlertStore,
+    store: QueueStore,
     client: httpx2.AsyncClient,
     now: float | None = None,
     *,

@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from types import MappingProxyType
 
 # Single source of truth for the three namespaces a YouTube feed uses. Keeping
 # them in one immutable mapping avoids scattering namespace string literals
-# across the code. Accidental item assignment raises ``TypeError``.
-NS = MappingProxyType(
+# across the code, and ``frozendict`` (PEP 814, builtin in 3.15) makes the
+# read-only contract a runtime guarantee: any accidental item assignment
+# raises ``TypeError``.
+NS: frozendict[str, str] = frozendict(
     {
         "atom": "http://www.w3.org/2005/Atom",
         "yt": "http://www.youtube.com/xml/schemas/2015",
@@ -74,7 +75,7 @@ def is_short_url(url: str) -> bool:
     return _SHORTS_URL_SEGMENT in url
 
 
-def _parse_entry(entry: ET.Element, *, defer_link_validation: bool = False) -> VideoEntry:
+def _parse_entry(entry: ET.Element) -> VideoEntry:
     """Build one VideoEntry from a single Atom <entry> element."""
     atom = NS["atom"]
     yt = NS["yt"]
@@ -84,45 +85,25 @@ def _parse_entry(entry: ET.Element, *, defer_link_validation: bool = False) -> V
     # media:title lives inside media:group, so search descendants.
     media_title = _text_or_none(entry.find(f".//{{{media}}}title"))
 
-    try:
-        url = _entry_url(entry)
-    except ValueError:
-        if not defer_link_validation:
-            raise
-        url = ""
-
     return VideoEntry(
         video_id=_text_or_none(entry.find(f"{{{yt}}}videoId")) or "",
         channel_id=_text_or_none(entry.find(f"{{{yt}}}channelId")) or "",
         title=atom_title or media_title or "",
-        url=url,
+        url=_entry_url(entry),
         channel_name=_text_or_none(entry.find(f"{{{atom}}}author/{{{atom}}}name")) or "",
         published=_text_or_none(entry.find(f"{{{atom}}}published")),
         updated=_text_or_none(entry.find(f"{{{atom}}}updated")),
     )
 
 
-def parse_atom(body: bytes | str, *, strict_root: bool = False) -> list[VideoEntry]:
+def parse_atom(body: bytes | str) -> list[VideoEntry]:
     """Parse a YouTube Atom feed body into a list of VideoEntry objects.
 
     Accepts raw bytes or an already decoded string. Malformed XML raises the
     underlying xml.etree.ElementTree.ParseError. A feed with no entries yields
-    an empty list. Strict mode requires an Atom feed and Atom entry tags,
-    and leaves missing links empty for callers to validate after filtering.
+    an empty list.
     """
     if isinstance(body, bytes):
         body = body.decode("utf-8")
     root = ET.fromstring(body)
-    atom = f"{{{NS['atom']}}}"
-    if strict_root:
-        if root.tag != f"{atom}feed":
-            raise ValueError("expected an Atom feed")
-        if any(
-            child.tag.rsplit("}", 1)[-1] == "entry" and child.tag != f"{atom}entry"
-            for child in root
-        ):
-            raise ValueError("entry must use the Atom namespace")
-    return [
-        _parse_entry(entry, defer_link_validation=strict_root)
-        for entry in root.findall(f"{atom}entry")
-    ]
+    return [_parse_entry(entry) for entry in root.findall(f"{{{NS['atom']}}}entry")]

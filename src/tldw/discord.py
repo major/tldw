@@ -163,7 +163,6 @@ async def _post_payload(
     payload: dict[str, Any],
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    before_post: Callable[[], None] | None = None,
 ) -> None:
     """POST a JSON payload to a Discord webhook with one retry on 429.
 
@@ -175,8 +174,6 @@ async def _post_payload(
         attempts += 1
         token = _webhook_request.set(True)
         try:
-            if before_post is not None:
-                before_post()
             response = await client.post(url, json=payload)
         finally:
             _webhook_request.reset(token)
@@ -201,7 +198,6 @@ async def send(
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    before_post: Callable[[], None] | None = None,
 ) -> None:
     """POST the chunked content to the Discord webhook.
 
@@ -222,7 +218,6 @@ async def send(
             url,
             {"content": chunk, "allowed_mentions": {"parse": []}},
             sleep=sleep,
-            before_post=before_post,
         )
         logger.debug("posted discord chunk %d (%d chars)", index, len(chunk))
 
@@ -319,9 +314,7 @@ def build_takeaway_embed(
     header. Only the header embed links to the video.
     """
     bullets_md = "\n".join(_format_bullet(b, video_id) for b in takeaway.bullets)
-    description = (
-        f"{takeaway.summary}\n\n{bullets_md}" if bullets_md else takeaway.summary
-    )
+    description = f"{takeaway.summary}\n\n{bullets_md}" if bullets_md else takeaway.summary
     return {
         "title": _truncate(f"{index}. {takeaway.title}", _EMBED_TITLE_MAX_CHARS),
         "description": _truncate(description, _EMBED_DESCRIPTION_MAX_CHARS),
@@ -462,7 +455,6 @@ async def send_embeds(
     embeds: list[dict[str, Any]],
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    before_post: Callable[[], None] | None = None,
 ) -> None:
     """Post all embeds to a Discord webhook as one message.
 
@@ -486,10 +478,6 @@ async def send_embeds(
         )
     url = webhook_url + DEFAULT_WEBHOOK_QUERY
     await _post_payload(
-        client,
-        url,
-        {"embeds": embeds, "allowed_mentions": {"parse": []}},
-        sleep=sleep,
-        before_post=before_post,
+        client, url, {"embeds": embeds, "allowed_mentions": {"parse": []}}, sleep=sleep
     )
     logger.debug("posted discord embeds message (%d embeds)", len(embeds))

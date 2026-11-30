@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Check out
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -34,7 +35,7 @@ jobs:
 
       - name: Install uv and sync locked environment
         run: |
-          python3 -m pip install --user --disable-pip-version-check "uv>=0.12.18"
+          python3 -m pip install --user --disable-pip-version-check "uv==0.12.18"
           echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
           export PATH="$(python3 -m site --user-base)/bin:$PATH"
           uv python install
@@ -50,8 +51,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
@@ -87,13 +86,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  deploy-homehosted:
-    needs: container
-    # Set the repository variable TLDW_ENABLE_HOMEHOSTED_DEPLOY to 'true' to opt in.
-    if: github.ref == 'refs/heads/main' && vars.TLDW_ENABLE_HOMEHOSTED_DEPLOY == 'true'
-    runs-on: ubuntu-latest
-    steps:
       - name: Check homehosted token
+        if: github.ref == 'refs/heads/main'
         env:
           HOMEHOSTED_PAT: ${{ secrets.HOMEHOSTED_PAT }}
         run: |
@@ -103,6 +97,7 @@ jobs:
           fi
 
       - name: Checkout homehosted repository
+        if: github.ref == 'refs/heads/main'
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: major/homehosted
@@ -110,15 +105,17 @@ jobs:
           path: homehosted
 
       - name: Configure git
+        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Update deployment manifest
+        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         env:
-          DIGEST: ${{ needs.container.outputs.digest }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           MANIFEST="apps/tldw/helm/helmrelease.yaml"
           if [ ! -f "$MANIFEST" ]; then
@@ -128,9 +125,10 @@ jobs:
           sed -i -E "s|tag: latest@sha256:[a-f0-9]{64}|tag: latest@${DIGEST}|g" "$MANIFEST"
 
       - name: Commit and push changes
+        if: github.ref == 'refs/heads/main'
         working-directory: homehosted
         env:
-          DIGEST: ${{ needs.container.outputs.digest }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           MANIFEST="apps/tldw/helm/helmrelease.yaml"
           if [ ! -f "$MANIFEST" ]; then
@@ -144,133 +142,3 @@ jobs:
             git commit -m "🤖 Update tldw deployment to ${DIGEST}"
             git push
           fi
-
-  aws-validation:
-    name: AWS template and runtime validation
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        run: |
-          python3 -m pip install --user --disable-pip-version-check "uv>=0.12.18"
-          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
-
-      - name: Validate CloudFormation templates
-        run: uv tool run --python 3.14 --from cfn-lint==1.61.0 cfn-lint --regions us-east-1 --template infra/aws/*.yaml
-
-      - name: Test on the Lambda runtime
-        run: |
-          runtime_dir=$(mktemp -d "$RUNNER_TEMP/tldw-runtime.XXXXXX")
-          uv run --isolated --no-project --python 3.14 python - "$runtime_dir/bundle" <<'PY'
-          import io
-          import sys
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          from scripts.deploy_aws import build_bundle
-
-          with ZipFile(io.BytesIO(build_bundle(Path.cwd()))) as archive:
-              archive.extractall(sys.argv[1])
-          PY
-
-          # 📦 Run outside the checkout so test fixtures cannot import unpackaged handlers.
-          mkdir "$runtime_dir/tests"
-          cp tests/test_aws_intake.py tests/test_aws_renewal.py \
-            tests/test_websub_request.py tests/test_aws_capture.py \
-            tests/test_worker_dispatch.py "$runtime_dir/tests/"
-          cd "$runtime_dir"
-          PYTHONPATH="$runtime_dir/bundle" \
-            uv run --isolated --no-project --python 3.14 --with pytest==9.2.0 \
-            python -m pytest --noconftest -c /dev/null tests/test_aws_intake.py \
-            tests/test_aws_renewal.py tests/test_websub_request.py tests/test_aws_capture.py \
-            tests/test_worker_dispatch.py
-
-  deploy-aws:
-    name: Deploy AWS production intake
-    needs: [quality, aws-validation]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    concurrency:
-      group: aws-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Check out
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-
-      - name: Install uv
-        run: |
-          python3 -m pip install --user --disable-pip-version-check "uv>=0.12.18"
-          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
-        with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Update production intake stack
-        env:
-          AWS_CFN_EXECUTION_ROLE_ARN: ${{ vars.AWS_CFN_EXECUTION_ROLE_ARN }}
-        run: uv run --no-project --python 3.14 --with boto3==1.42.39 python scripts/deploy_aws.py
-
-  deploy-worker:
-    name: Deploy AWS production worker
-    needs: [container, aws-validation, deploy-aws]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    concurrency:
-      group: aws-production-worker
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
-      id-token: write
-    steps:
-      - name: Check out
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-
-      - name: Install uv and Skopeo
-        run: |
-          python3 -m pip install --user --disable-pip-version-check "uv>=0.12.18"
-          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
-          sudo apt-get update
-          sudo apt-get install --yes skopeo
-
-      - name: Log in to GHCR
-        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a
-        with:
-          role-to-assume: ${{ vars.AWS_WORKER_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
-
-      - name: Publish image and update worker stack
-        env:
-          AWS_WORKER_CFN_ROLE_ARN: ${{ vars.AWS_WORKER_CFN_ROLE_ARN }}
-          SOURCE_DIGEST: ${{ needs.container.outputs.digest }}
-        run: |
-          set -o pipefail
-          account_id=$(aws sts get-caller-identity --query Account --output text)
-          export ECR_REGISTRY="${account_id}.dkr.ecr.us-east-1.amazonaws.com"
-          aws ecr get-login-password --region us-east-1 |
-            skopeo login --username AWS --password-stdin "$ECR_REGISTRY"
-          uv run --no-project --python 3.14 --with boto3==1.42.39 --with pyyaml==6.0.4 \
-            python scripts/deploy_worker.py

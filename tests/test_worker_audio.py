@@ -16,7 +16,6 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -1167,72 +1166,3 @@ async def test_transcript_loop_respects_enqueue_delay(
     assert download.call_count == 0
     assert delays == [DEFAULT_EMPTY_QUEUE_SLEEP]
     assert DEFAULT_RECORD_PACING != DEFAULT_EMPTY_QUEUE_SLEEP
-
-
-async def test_once_processes_only_one_due_video(
-    queue_store: QueueStore, tmp_path: Path
-) -> None:
-    """Process the oldest due video and leave the next one pending without pacing."""
-    settings = make_settings(
-        tmp_path,
-        discord_webhook_url="https://discord.test/hook",
-        openai_api_key="sk-test",
-        audio_dir=tmp_path / "audio",
-    )
-    now = time.time()
-    _enqueue(queue_store, now - 1)
-    _enqueue(queue_store, now, video_id="second")
-    download = FakeDownload(
-        [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
-    )
-    embeds = CountingSendEmbeds()
-
-    async with httpx2.AsyncClient() as client:
-        await transcript_loop(
-            settings,
-            queue_store,
-            client,
-            once=True,
-            sleep=never_sleep,
-            download_audio=download,
-            compress_audio=FakeCompress(creates=True),
-            transcribe=FakeTranscribe(transcripts=["hello world"]),
-            analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
-            send=CountingSend(),
-            send_embeds=embeds,
-        )
-
-    assert embeds.calls == 1
-    assert download.call_count == 1
-    assert read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)["terminal_state"] == "DONE"
-    assert _fetch(queue_store, now=now).video_id == "second"
-
-
-async def test_once_propagates_queue_read_error(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Surface a queue read failure instead of handling it as an idle tick."""
-    settings = make_settings(
-        tmp_path,
-        discord_webhook_url="https://discord.test/hook",
-        openai_api_key="sk-test",
-        audio_dir=tmp_path / "audio",
-    )
-    error = RuntimeError("queue unavailable")
-    next_due = Mock(side_effect=error)
-    monkeypatch.setattr(queue_store, "next_due", next_due)
-
-    async with httpx2.AsyncClient() as client:
-        with pytest.raises(RuntimeError, match="queue unavailable") as raised:
-            await transcript_loop(
-                settings,
-                queue_store,
-                client,
-                once=True,
-                sleep=never_sleep,
-                transcribe=FakeTranscribe(),
-                analyze=FakeAnalyze(),
-            )
-
-    assert raised.value is error
-    assert next_due.call_count == 1

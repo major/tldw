@@ -20,6 +20,18 @@ Parameters:
     Type: String
     AllowedPattern: 'UC[A-Za-z0-9_-]{22}(,UC[A-Za-z0-9_-]{22})*'
     ConstraintDescription: Enter a comma-separated list of YouTube channel IDs without spaces.
+  ManagedChannelIds:
+    Type: String
+    Default: ''
+    AllowedPattern: '(UC[A-Za-z0-9_-]{22}(,UC[A-Za-z0-9_-]{22}){0,9})?'
+    ConstraintDescription: Leave empty or enter up to 10 comma-separated YouTube channel IDs without spaces.
+  RenewalScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+
+Conditions:
+  RenewalScheduleEnabled: !Equals [!Ref RenewalScheduleState, ENABLED]
 
 Resources:
   IntakeQueue:
@@ -80,7 +92,9 @@ Resources:
                 Action: sqs:SendMessage
                 Resource: !GetAtt IntakeQueue.Arn
               - Effect: Allow
-                Action: dynamodb:DeleteItem
+                Action:
+                  - dynamodb:DeleteItem
+                  - dynamodb:PutItem
                 Resource: !GetAtt PendingIntents.Arn
               - Effect: Allow
                 Action:
@@ -131,6 +145,145 @@ Resources:
       Principal: '*'
       InvokedViaFunctionUrl: true
 
+  RenewalLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-renewal
+      RetentionInDays: 14
+
+  RenewalRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: Renewal
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt PendingIntents.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt RenewalLogGroup.Arn
+
+  RenewalFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-renewal
+      Runtime: python3.14
+      Handler: renewal.handler
+      Architectures: [arm64]
+      Timeout: 180
+      Role: !GetAtt RenewalRole.Arn
+      Code:
+        S3Bucket: !Ref CodeBucket
+        S3Key: !Ref CodeKey
+        S3ObjectVersion: !Ref CodeVersion
+      Environment:
+        Variables:
+          CHANNEL_IDS: !Ref ChannelIds
+          MANAGED_CHANNEL_IDS: !Ref ManagedChannelIds
+          HUB_SECRET: !Sub '{{resolve:secretsmanager:${HubSecret}:SecretString}}'
+          CALLBACK_URL: !Sub ${CallbackFunctionUrl.FunctionUrl}pubsub/callback
+          PENDING_INTENTS_TABLE: !Ref PendingIntents
+
+  RenewalEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref RenewalFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  RenewalSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default
+      Policies:
+        - PolicyName: InvokeRenewal
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt RenewalFunction.Arn
+
+  RenewalSchedule:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: RenewalEventInvokeConfig
+    Properties:
+      GroupName: default
+      ScheduleExpression: rate(1 hour)
+      State: !Ref RenewalScheduleState
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt RenewalFunction.Arn
+        RoleArn: !GetAtt RenewalSchedulerRole.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 300
+          MaximumRetryAttempts: 2
+
+  RenewalAlarmTopic:
+    Type: AWS::SNS::Topic
+
+  RenewalErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RenewalFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref RenewalAlarmTopic
+
+  RenewalMissingInvocationsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RenewalScheduleEnabled
+    Properties:
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref RenewalFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Ref RenewalAlarmTopic
+
 Outputs:
   CallbackUrl:
     Value: !Sub ${CallbackFunctionUrl.FunctionUrl}pubsub/callback
@@ -142,3 +295,7 @@ Outputs:
     Value: !Ref PendingIntents
   CallbackLogGroupName:
     Value: !Ref CallbackLogGroup
+  RenewalFunctionName:
+    Value: !Ref RenewalFunction
+  RenewalAlarmTopicArn:
+    Value: !Ref RenewalAlarmTopic

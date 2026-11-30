@@ -88,7 +88,6 @@ Resources:
                 Resource: '*'
               - Effect: Allow
                 Action:
-                  - ecs:DeregisterTaskDefinition
                   - ecs:ListTagsForResource
                   - ecs:TagResource
                   - ecs:UntagResource

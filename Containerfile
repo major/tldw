@@ -4,7 +4,7 @@
 # headers, and the toolchain (gcc, make, etc.) needed to compile the project's
 # wheels. That makes it suitable for both the builder stage below and the
 # runtime stage at the bottom of this file.
-FROM python:3.15@sha256:e5023b583e6b01a5f4b65bda124eea005e41217fe262699a27a8a05ede521708 AS builder
+FROM python:3.15@sha256:78fdee7f4025af531d8d25dc5712ad17d1e7db548185122a5d25b97af4178f8e AS builder
 
 ENV PATH="/tmp/.local/bin:${PATH}"
 
@@ -36,7 +36,7 @@ RUN curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x8
 # Same official image for the runtime stage. Using the full Debian variant
 # keeps the system libraries yt-dlp reaches into (libsqlite3, libssl, etc.)
 # present, and gives us apt-get for installing ffmpeg below.
-FROM python:3.15@sha256:e5023b583e6b01a5f4b65bda124eea005e41217fe262699a27a8a05ede521708
+FROM python:3.15@sha256:78fdee7f4025af531d8d25dc5712ad17d1e7db548185122a5d25b97af4178f8e
 
 ARG GIT_SHA=unknown
 ARG BUILD_TIME=unknown

@@ -15,6 +15,7 @@ import subprocess
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -29,7 +30,7 @@ from helpers import (
     read_queue_row,
 )
 from tldw import worker
-from tldw.audio import CompressError, DownloadResult, ProbeState
+from tldw.audio import CompressError, DownloadResult, ProbeState, classify_error
 from tldw.config import Settings
 from tldw.llm import Takeaways
 from tldw.queue import QueueRecord, QueueStore
@@ -540,6 +541,54 @@ async def test_process_record_audio_classifies_429_as_rate_limited_and_streaks(
     assert abs((updated.next_attempt_at - now) - 300.0) <= 1.0
     assert updated.rate_limit_streak == 1
     assert transcribe.call_count == 0
+
+
+async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
+    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry 30 minutes after the 403 failure, clear the 429 streak, and alert."""
+    # Arrange
+    settings = make_settings(
+        tmp_path,
+        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        discord_alert_user_id="123456789012345678",
+        audio_dir=tmp_path / "audio",
+        openai_api_key="sk-test",
+    )
+    now = 1000.0
+    failed_at = now + 300.0
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: failed_at))
+    _enqueue(queue_store, now)
+    queue_store.reschedule(_VIDEO_ID, rate_limit_streak=2)
+    state, detail = classify_error("HTTP Error 403: Forbidden")
+    download = FakeDownload([DownloadResult(state, None, detail)])
+
+    # Act
+    await _run_audio(
+        queue_store,
+        settings,
+        now=now,
+        download=download,
+        compress=FakeCompress(),
+        transcribe=FakeTranscribe(),
+        analyze=FakeAnalyze(),
+        sender=CountingSend(),
+        embeds_sender=CountingSendEmbeds(),
+    )
+
+    # Assert
+    assert queue_store.counts() == {"pending": 1}
+    retry_at = failed_at + 1800.0
+    assert queue_store.next_due(now=retry_at - 1.0) is None
+    updated = _fetch(queue_store, retry_at)
+    assert updated.next_attempt_at == retry_at
+    assert updated.rate_limit_streak == 0
+    alert = queue_store.next_failure_alert()
+    assert alert is not None
+    assert alert.video_id == _VIDEO_ID
+    assert alert.stage == "download"
+    assert alert.retrying is True
+    assert "403" in alert.reason
 
 
 @pytest.mark.parametrize("include_live", [False, True])

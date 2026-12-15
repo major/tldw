@@ -51,7 +51,7 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_TRANSCRIPT_DIR` | No | `transcripts` | Directory where the audio pipeline caches its `.txt` transcripts |
 | `TLDW_TRANSCRIPT_LINES` | No | `10` | How many transcript lines to include in each Discord message |
 | `TLDW_POLL_BASE_SECONDS` | No | `600` | First retry delay in seconds |
-| `TLDW_POLL_CAP_SECONDS` | No | `3600` | Maximum retry delay in seconds |
+| `TLDW_POLL_CAP_SECONDS` | No | `3600` | Maximum poll backoff delay in seconds |
 | `TLDW_GIVEUP_SECONDS` | No | `172800` | Stop retrying a video after this many seconds |
 | `TLDW_YTDLP_COOKIES_FILE` | No | unset | Optional path to a Netscape-format cookies file. Improves reliability when YouTube applies bot checks |
 | `TLDW_OPENAI_API_KEY` | Yes (for worker) | unset | API key required for audio transcription; the worker exits without it |
@@ -117,6 +117,8 @@ containers:
 ```
 
 YouTube session cookies expire, typically after a few weeks of inactivity. When they go stale the original symptom comes back, so refresh the file from the browser and restart the pod.
+
+If a YouTube audio download fails with HTTP 403, tldw reschedules it for 30 minutes after each failure while the video is within `TLDW_GIVEUP_SECONDS` (48 hours from enqueue by default). This fixed delay is separate from poll backoff.
 
 ### LLM video takeaways
 

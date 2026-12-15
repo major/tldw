@@ -15,8 +15,7 @@ Both functions are blocking. The worker calls them through
 yt-dlp waits on the network or ffmpeg grinds on the CPU.
 
 The download result uses the ``ProbeState`` enum this module owns so the worker
-state machine does not need a second vocabulary for the same outcomes (READY,
-NOT_READY, UNAVAILABLE, RATE_LIMITED).
+state machine does not need a second vocabulary for the same outcomes.
 """
 
 from __future__ import annotations
@@ -54,11 +53,11 @@ __all__ = [
 # reliable for the on-disk name, so the file is located by globbing instead.
 _AUDIO_EXTS = ("webm", "m4a", "mp4", "opus", "mkv")
 
-# These are the exact yt-dlp error fragments we have seen live, in match
-# priority order. A 429 is transient, an unavailable video is permanent, and a
-# missing PO token means the request was rejected before the media was even
-# considered, so it is retryable rather than a hard failure.
+# Match known yt-dlp error fragments in priority order. Explicit HTTP 403 is
+# retryable, but "Forbidden" without the HTTP status still means unavailable.
 _RE_429 = re.compile(r"HTTP Error 429|Too Many Requests|RequestBlocked")
+_RE_403 = re.compile(r"HTTP Error 403\b")
+_RE_FORBIDDEN = re.compile(r"Forbidden")
 _RE_UNAVAILABLE = re.compile(
     r"This video is unavailable|Private video|"
     r"Sign in to confirm you're not a bot|terminated|removed"
@@ -84,37 +83,29 @@ class YoutubeDLProtocol(Protocol):
 class ProbeState(StrEnum):
     """Outcome of one download, from the worker's point of view.
 
-    READY, NOT_READY, and RATE_LIMITED are all retryable in their own way, while
-    UNAVAILABLE is permanent, and SKIPPED_LIVE is a normal terminal skip.
+    READY means the download succeeded. NOT_READY, RATE_LIMITED, and FORBIDDEN
+    are retryable. UNAVAILABLE is permanent, and SKIPPED_LIVE is a normal
+    terminal skip.
     """
 
     READY = "READY"  # media file written
     NOT_READY = "NOT_READY"  # no media; either pending or never (worker decides)
-    UNAVAILABLE = "UNAVAILABLE"  # video private/removed/bot-checked/forbidden; permanent
+    UNAVAILABLE = "UNAVAILABLE"  # permanent download failure
     RATE_LIMITED = "RATE_LIMITED"  # HTTP 429; transient
+    FORBIDDEN = "FORBIDDEN"  # explicit HTTP 403; retry after a fixed delay
     SKIPPED_LIVE = "SKIPPED_LIVE"  # excluded by content policy
-
-
-# HTTP 403 from the media server is bot-checked traffic: the cluster egress IP
-# is rejected before any media token is even considered, and the failed
-# ladder below emits "unable to download video data: HTTP Error 403:
-# Forbidden" verbatim. Treating it as transient lets a single stuck video
-# burn the full 48h give-up window against a hard IP block, so we surface it
-# as a permanent UNAVAILABLE instead. Recovery needs a working PO token or
-# cookies file, not a fresh attempt.
-_RE_FORBIDDEN = re.compile(r"HTTP Error 403|Forbidden")
 
 
 def classify_error(message: str) -> tuple[ProbeState, str]:
     """Map a yt-dlp error message to ``(ProbeState, short detail)``.
 
-    Priority is 429, then unavailable (including HTTP 403), then missing PO
-    token, then an unknown fallback. The 403 case sits with the unavailable
-    family: cluster egress IPs hit bot checks long before a media URL resolves,
-    so a fresh retry just wastes the 48h give-up window.
+    Priority is 429, explicit HTTP 403, unavailable (including bare Forbidden),
+    missing PO token, then an unknown fallback.
     """
     if _RE_429.search(message):
         return ProbeState.RATE_LIMITED, "rate_limited"
+    if _RE_403.search(message):
+        return ProbeState.FORBIDDEN, "forbidden"
     if _RE_FORBIDDEN.search(message):
         return ProbeState.UNAVAILABLE, "forbidden"
     if _RE_UNAVAILABLE.search(message):

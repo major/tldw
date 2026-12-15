@@ -82,6 +82,8 @@ DEFAULT_RECORD_PACING: float = 5.0
 # rather than drain the rate-limit budget. With backoff base 300s and cap
 # 3600s, seven waits total roughly 4 hours before the eighth 429 trips.
 DEFAULT_MAX_RATE_LIMIT_ATTEMPTS: int = 8
+# HTTP 403 retries use a fixed delay instead of poll backoff.
+_FORBIDDEN_RETRY_SECONDS = 30 * 60
 # 🧭 Total takeaway LLM calls per record, counting the first try. Transient
 # failures reschedule until this many calls have run; the last failure then
 # posts an error notice instead of retrying again.
@@ -349,11 +351,12 @@ async def _process_record_audio(
     """Process one record through the audio pipeline.
 
     Stage sequence:
-      1. 48h give-up.
+      1. Enforce the retry window (48 hours by default).
       2. If transcript_path is set, read it and skip to LLM/send.
       3. If audio_path is set, skip download+compress and go to transcribe.
       4. Otherwise: mark_attempt(now), download_audio (to_thread).
          - RATE_LIMITED streak / give-up
+         - FORBIDDEN retry after 30 minutes and reset the rate-limit streak
          - UNAVAILABLE give-up
          - NOT_READY backoff
          - READY: compress_audio (to_thread); on CompressError, reschedule
@@ -501,7 +504,8 @@ async def _download_stage(
     Returns the raw file path, or None when the worker should stop this pass
     (a terminal state was set or the record was rescheduled). The attempt is
     counted before the blocking download, so a process killed mid-download
-    still records the attempt.
+    still records the attempt. Explicit HTTP 403 retries use a fixed 30-minute
+    delay and do not count toward the HTTP 429 streak.
     """
     store.mark_attempt(record.video_id, now=now)
     opts = build_audio_ydl_opts(
@@ -567,8 +571,7 @@ async def _download_stage(
         return path
 
     if result.state is ProbeState.RATE_LIMITED:
-        # Count consecutive 429s on the row. Any other outcome resets this to 0,
-        # so the give-up budget only trips on a real streak.
+        # Count 429s on the row. FORBIDDEN and NOT_READY reset the streak.
         new_streak = record.rate_limit_streak + 1
         record_failure(
             settings,
@@ -597,6 +600,25 @@ async def _download_stage(
                 next_attempt_at=now + delay,
                 rate_limit_streak=new_streak,
             )
+        return None
+
+    if result.state is ProbeState.FORBIDDEN:
+        # Start the retry delay at failure time, not when the download started.
+        failed_at = time.time()
+        record_failure(
+            settings,
+            store,
+            record,
+            "download",
+            "Audio download failed with HTTP 403. Retrying in 30 minutes.",
+            True,
+            failed_at,
+        )
+        store.reschedule(
+            record.video_id,
+            next_attempt_at=failed_at + _FORBIDDEN_RETRY_SECONDS,
+            rate_limit_streak=0,
+        )
         return None
 
     if result.state is ProbeState.UNAVAILABLE:

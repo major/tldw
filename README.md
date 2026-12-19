@@ -138,10 +138,14 @@ at `$TLDW_OPENCODE_DIRECTORY/.opencode/agents/tldw-transcript.md`, using a
 dedicated workspace. Set `TLDW_OPENCODE_URL` and `TLDW_OPENCODE_PASSWORD` in the
 tldw deployment. The worker must be able to reach the HTTPS origin.
 
-tldw sends the video title, transcript text, topic instructions, and the
-`Takeaways` JSON schema in a fresh session with all tools denied. Each
-session explicitly requests `openai/gpt-6.2-sol#medium`; OpenCode controls
-the output budget. OpenCode stores the prompt and reply in the session.
+tldw uploads a UTF-8 transcript file to the agent workspace and attaches a
+header-only preview to a fresh session with the video title, topic
+instructions, and `Takeaways` JSON schema. The only tool allowed in that
+session is `read` on the uploaded file, so the agent can read the transcript
+by line range. Each session explicitly requests `openai/gpt-6.2-sol#medium`;
+OpenCode controls the output budget. Uploaded transcripts remain in the
+server workspace, and OpenCode stores the prompt, tool output, and reply
+in the session.
 tldw validates the raw JSON before sending it to Discord. Audio transcription
 still uses the OpenAI settings and requires `TLDW_OPENAI_API_KEY`.
 

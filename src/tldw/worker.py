@@ -63,7 +63,8 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.llm import OpenAIAnalyzer, TakeawayAnalyzer, Takeaways
+from tldw.llm import SYSTEM_PROMPT, OpenAIAnalyzer, TakeawayAnalyzer, Takeaways
+from tldw.opencode import OpenCodeAnalyzer
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
@@ -109,16 +110,17 @@ fakes via the same shape."""
 
 
 def _default_analyze_factory(
-    settings: Settings, *, system_prompt: str | None = None
+    settings: Settings, *, system_prompt: str = SYSTEM_PROMPT
 ) -> AnalyzeFn:
     """Build the production analyzer from settings. Returns a closure."""
     analyzer: TakeawayAnalyzer = (
-        OpenAIAnalyzer(settings)
-        if system_prompt is None
+        OpenCodeAnalyzer(settings, system_prompt=system_prompt)
+        if settings.opencode_url
         else OpenAIAnalyzer(settings, system_prompt=system_prompt)
     )
 
     async def _analyze(rendered: str, video_id: str, title: str) -> Takeaways:
+        """Adapt the analyzer protocol to the worker's callable signature."""
         return await analyzer.analyze(rendered, video_id=video_id, title=title)
 
     return _analyze
@@ -962,11 +964,9 @@ async def _llm_and_send_stage(
                 )
                 return
             logger.info(
-                "handing off to LLM: video=%s model=%s max_output_tokens=%d "
-                "transcript_chars=%d",
+                "handing off to LLM: video=%s backend=%s transcript_chars=%d",
                 record.video_id,
-                settings.openai_model,
-                settings.llm_max_output_tokens,
+                "opencode" if settings.opencode_url else "openai",
                 len(text),
             )
             # 🧭 Persist the call count before the call, so a crash mid-call still counts.

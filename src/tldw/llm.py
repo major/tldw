@@ -122,6 +122,30 @@ class TakeawayAnalyzer(Protocol):
     ) -> Takeaways: ...
 
 
+def limit_transcript(transcript: str, *, video_id: str, max_chars: int) -> str:
+    """Apply the transcript-only input cap and log when text is dropped."""
+    if len(transcript) > max_chars:
+        logger.warning(
+            "transcript for %s is %d chars, truncating to %d",
+            video_id,
+            len(transcript),
+            max_chars,
+        )
+        return transcript[:max_chars]
+    return transcript
+
+
+def cap_bullets(takeaways: Takeaways, cap: int) -> Takeaways:
+    """Cap the bullets per item while preserving the briefing header."""
+    if cap <= 0:
+        return takeaways
+    capped_items = [
+        item.model_copy(update={"bullets": item.bullets[:cap]})
+        for item in takeaways.items
+    ]
+    return takeaways.model_copy(update={"items": capped_items})
+
+
 class _ResponseLoggingModel(WrapperModel):
     """Log each nonstreaming response before Agent validation or retries."""
 
@@ -235,14 +259,9 @@ class OpenAIAnalyzer:
         reuse is not worth leaking one video's session into another. The
         per-takeaway bullet cap is applied after validation.
         """
-        if len(transcript) > self._settings.llm_max_input_chars:
-            logger.warning(
-                "transcript for %s is %d chars, truncating to %d",
-                video_id,
-                len(transcript),
-                self._settings.llm_max_input_chars,
-            )
-            transcript = transcript[: self._settings.llm_max_input_chars]
+        transcript = limit_transcript(
+            transcript, video_id=video_id, max_chars=self._settings.llm_max_input_chars
+        )
         user_prompt = f"Video title: {title}\n---\n{transcript}"
 
         async with self._build_client() as client:
@@ -272,22 +291,7 @@ class OpenAIAnalyzer:
             )
             takeaways = result.output
 
-        return self._cap_bullets(takeaways)
-
-    def _cap_bullets(self, takeaways: Takeaways) -> Takeaways:
-        """Return takeaways with each item's bullets capped at the config limit.
-
-        ``model_copy`` keeps the header fields (``bottom_line`` and ``watch``)
-        that a fresh ``Takeaways(items=...)`` would drop.
-        """
-        cap = self._settings.takeaway_max_bullets
-        if cap <= 0:
-            return takeaways
-        capped_items = [
-            item.model_copy(update={"bullets": item.bullets[:cap]})
-            for item in takeaways.items
-        ]
-        return takeaways.model_copy(update={"items": capped_items})
+        return cap_bullets(takeaways, self._settings.takeaway_max_bullets)
 
 
 @dataclass(frozen=True)

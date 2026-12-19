@@ -2,6 +2,7 @@
 
 import json
 from functools import partial
+from pathlib import PurePosixPath
 
 import httpx2
 import pytest
@@ -10,15 +11,37 @@ from pydantic_ai.exceptions import ModelServerError
 
 from helpers import make_takeaways
 from tldw.config import Settings
+from tldw.opencode import TRANSCRIPT_LINE_WIDTH, _transcript_file
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
 EXPECTED_MODEL = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "medium"}
 
 
+def test_transcript_file_wraps_long_audio_text():
+    """Keep a single ASR paragraph readable as multiple physical lines."""
+    transcript = "[0:00] " + "Market levels follow. " * 50
+
+    header, *lines = _transcript_file(transcript).splitlines()
+
+    assert header == f"Transcript: {len(lines)} lines of source text from line 2."
+    assert len(lines) > 1
+    assert max(map(len, lines)) <= TRANSCRIPT_LINE_WIDTH
+    assert " ".join(lines) == transcript.rstrip()
+
+
 @pytest.mark.parametrize(
     "outcome",
-    ["success", "unexpected_permissions", "unexpected_model", "invalid_json", "unavailable"],
+    [
+        "success",
+        "unexpected_permissions",
+        "unexpected_model",
+        "wrong_upload_path",
+        "wrong_file",
+        "no_read",
+        "invalid_json",
+        "unavailable",
+    ],
 )
 async def test_worker_opencode_analysis(monkeypatch, outcome):
     """Use the topic prompt and validate both the session and its raw reply."""
@@ -30,15 +53,27 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
     )
     takeaways = make_takeaways(bullet_count=2)
     requests = []
+    directory = PurePosixPath("/home/major/tldw-agent")
+    attachment_name = ""
 
     def respond(request):
         """Simulate OpenCode session creation, submission, and completion."""
+        nonlocal attachment_name
         requests.append((request.method, request.url.path))
         assert request.headers["authorization"] == "Basic b3BlbmNvZGU6dGVzdC10b2tlbg=="
         match request.method, request.url.path:
             case "POST", "/api/session":
                 payload = json.loads(request.content)
-                assert payload["permissions"] == DENY_TOOLS
+                assert payload["permissions"][0:1] == DENY_TOOLS
+                assert len(payload["permissions"]) == 2
+                permission = payload["permissions"][1]
+                attachment_name = permission["resource"]
+                assert permission == {
+                    "action": "read", "resource": attachment_name, "effect": "allow",
+                }
+                assert attachment_name.startswith("transcript-")
+                assert attachment_name.endswith(".txt")
+                assert not any(char in attachment_name for char in "/*?[]")
                 assert payload["model"] == EXPECTED_MODEL
                 assert payload["location"] == {"directory": "/home/major/tldw-agent"}
                 return httpx2.Response(
@@ -52,20 +87,49 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
                                 if outcome == "unexpected_model"
                                 else EXPECTED_MODEL
                             ),
-                            "permissions": [] if outcome == "unexpected_permissions" else DENY_TOOLS,
+                            "permissions": (
+                                [] if outcome == "unexpected_permissions" else payload["permissions"]
+                            ),
                         }
                     },
                 )
+            case "POST", "/api/experimental/fs/write":
+                assert request.url.params["location[directory]"] == str(directory)
+                assert request.url.params["path"] == attachment_name
+                assert request.headers["content-type"] == "application/octet-stream"
+                assert request.content.splitlines()[1:] == [b"0123456789"]
+                saved_name = "other.txt" if outcome == "wrong_upload_path" else attachment_name
+                return httpx2.Response(200, json={"data": {"path": str(directory / saved_name)}})
             case "POST", "/api/session/ses_test/prompt":
-                text = json.loads(request.content)["text"]
+                payload = json.loads(request.content)
+                text = payload["text"]
                 assert "Cover the legal ruling" in text
                 assert '"timestamp_seconds"' in text
-                assert text.endswith('{"title":"Example title","transcript":"0123456789"}')
+                assert "Example title" in text
+                assert attachment_name in text
+                assert "0123456789" not in text
+                assert payload["files"] == [
+                    {"uri": f"file://{directory / attachment_name}?start=1&end=1",
+                     "name": "transcript.txt"},
+                ]
                 return httpx2.Response(200)
             case "GET", "/api/session/ses_test/message":
                 if outcome == "unavailable":
                     return httpx2.Response(503)
                 text = '{"items":[]}' if outcome == "invalid_json" else takeaways.model_dump_json()
+                tool_message = {
+                    "type": "assistant",
+                    "agent": "tldw-transcript",
+                    "finish": "tool-calls",
+                    "content": [{
+                        "type": "tool",
+                        "name": "read",
+                        "state": {
+                            "status": "completed",
+                            "input": {"path": "other.txt" if outcome == "wrong_file" else attachment_name},
+                        },
+                    }],
+                }
                 return httpx2.Response(
                     200,
                     json={
@@ -77,6 +141,7 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
                                 "finish": "stop",
                                 "content": [{"type": "text", "text": text}],
                             },
+                            *([] if outcome == "no_read" else [tool_message]),
                         ]
                     },
                 )
@@ -96,8 +161,18 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
         with pytest.raises(ValueError, match="agent, model, or permissions"):
             await analyze("0123456789cut", "test_video", "Example title")
         assert requests == [("POST", "/api/session")]
+    elif outcome == "wrong_upload_path":
+        with pytest.raises(ValueError, match="unexpected transcript file path"):
+            await analyze("0123456789cut", "test_video", "Example title")
+        assert requests == [
+            ("POST", "/api/session"),
+            ("POST", "/api/experimental/fs/write"),
+        ]
     elif outcome == "invalid_json":
         with pytest.raises(ValueError, match="invalid takeaway JSON"):
+            await analyze("0123456789cut", "test_video", "Example title")
+    elif outcome in ("wrong_file", "no_read"):
+        with pytest.raises(ValueError, match="transcript read"):
             await analyze("0123456789cut", "test_video", "Example title")
     elif outcome == "unavailable":
         with pytest.raises(ModelServerError, match="HTTP 503"):

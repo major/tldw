@@ -58,6 +58,9 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Base URL for the OpenAI-compatible endpoint |
 | `TLDW_OPENAI_MODEL` | No | `gpt-6.2-sol` | Model name to request from the endpoint |
 | `TLDW_OPENAI_REASONING_EFFORT` | No | `high` | Reasoning effort for takeaway requests. One of `low`, `medium`, `high`, `xhigh`, or `max`. `none` and `minimal` are rejected at startup |
+| `TLDW_OPENCODE_URL` | No | unset | HTTPS origin of an OpenCode V2 server. Setting it selects OpenCode for takeaways |
+| `TLDW_OPENCODE_PASSWORD` | With OpenCode | unset | OpenCode server password. Set it through your deployment's secret configuration |
+| `TLDW_OPENCODE_DIRECTORY` | No | `/home/major/tldw-agent` | Absolute workspace path on the OpenCode server |
 | `TLDW_LLM_TIMEOUT_SECONDS` | No | `600.0` | Overall budget for one takeaway call, including SDK retries |
 | `TLDW_LLM_REQUEST_TIMEOUT_SECONDS` | No | `240.0` | Timeout for each HTTP request to the takeaway model. Must be greater than 0. The SDK retries transient HTTP failures up to 1 time |
 | `TLDW_LLM_MAX_OUTPUT_TOKENS` | No | `32768` | Maximum tokens the takeaway model may generate, including reasoning tokens |
@@ -128,7 +131,21 @@ Compressed audio is split without re-encoding when needed, with a size-aware int
 
 If the model call fails, the worker does not post the plain digest. Timeouts, connection errors, HTTP 429, and 5xx responses are transient. For these, the worker does not post anything and reschedules the video with backoff: `TLDW_POLL_BASE_SECONDS` doubles on each retry, capped by `TLDW_POLL_CAP_SECONDS`. Each video gets up to 3 LLM attempts. Invalid model output and other API errors are permanent. A permanent error, or a transient error on the third attempt, posts a short notice with the title, channel, URL, and `⚠️ Summary failed: <ErrorType>: <message>`. The notice never includes transcript text. The video is then marked done with detail `llm_error`. Retries never re-download audio, because the transcript is cached. A bad LLM call never costs a retry against YouTube: it is not a download, so it does not consume the request budget. :robot:
 
-#### Output token diagnostics :mag:
+#### OpenCode takeaways
+
+On the OpenCode server, place [`opencode/tldw-transcript.md`](opencode/tldw-transcript.md)
+at `$TLDW_OPENCODE_DIRECTORY/.opencode/agents/tldw-transcript.md`, using a
+dedicated workspace. Set `TLDW_OPENCODE_URL` and `TLDW_OPENCODE_PASSWORD` in the
+tldw deployment. The worker must be able to reach the HTTPS origin.
+
+tldw sends the video title, transcript text, topic instructions, and the
+`Takeaways` JSON schema in a fresh session with all tools denied. Each
+session explicitly requests `openai/gpt-6.2-sol#medium`; OpenCode controls
+the output budget. OpenCode stores the prompt and reply in the session.
+tldw validates the raw JSON before sending it to Discord. Audio transcription
+still uses the OpenAI settings and requires `TLDW_OPENAI_API_KEY`.
+
+#### OpenAI output token diagnostics :mag:
 
 Each returned model response emits a structured `event=llm_response` log before output validation, including responses that trigger retries or fail the analysis. Fields include `video_id`, `model`, `attempt` (starting at 1 per analysis), `input_tokens`, `output_tokens`, `reasoning_tokens`, `max_output_tokens`, `output_budget_fraction`, `finish_reason`, and `provider_finish_reason`. Reasoning tokens are included in output tokens, not added to them; unavailable reasoning counts and finish reasons are `null`. Prompts, transcript text, output content, and unrelated provider metadata are not included.
 

@@ -18,9 +18,10 @@ import logging
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 __all__ = ["Settings", "resolve_channel_ids"]
@@ -55,10 +56,13 @@ class Settings(BaseSettings):
         TLDW_POLL_CAP_SECONDS: maximum retry delay for the worker, in seconds.
         TLDW_GIVEUP_SECONDS: stop retrying a video after this many seconds.
         TLDW_YTDLP_COOKIES_FILE: optional Netscape-format cookies file.
-        TLDW_OPENAI_API_KEY: API key for the OpenAI LLM; unset disables takeaways.
+        TLDW_OPENAI_API_KEY: API key for audio transcription and direct OpenAI analysis.
         TLDW_OPENAI_BASE_URL: base URL for the OpenAI-compatible endpoint.
         TLDW_OPENAI_MODEL: model name to request from the endpoint.
         TLDW_OPENAI_REASONING_EFFORT: reasoning effort for takeaways; one of low, medium, high, xhigh, max.
+        TLDW_OPENCODE_URL: optional HTTPS origin for the OpenCode takeaway backend.
+        TLDW_OPENCODE_PASSWORD: server password, required when OpenCode is enabled.
+        TLDW_OPENCODE_DIRECTORY: absolute path to the agent workspace on the server.
         TLDW_LLM_TIMEOUT_SECONDS: overall budget for one takeaway call, including SDK retries.
         TLDW_LLM_REQUEST_TIMEOUT_SECONDS: timeout for each HTTP request in a takeaway call.
         TLDW_LLM_MAX_OUTPUT_TOKENS: max tokens the takeaway model may generate.
@@ -118,9 +122,7 @@ class Settings(BaseSettings):
     # Optional yt-dlp cookies (Netscape format) for reliability.
     ytdlp_cookies_file: Path | None = None
 
-    # LLM video takeaways (OpenAI). An unset API key turns the whole feature
-    # off; there is no separate enable flag. The base URL defaults to the
-    # public OpenAI endpoint and the model defaults to ``gpt-6.2-sol``.
+    # OpenAI credentials for transcription and the default takeaway backend.
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-6.2-sol"
@@ -128,6 +130,10 @@ class Settings(BaseSettings):
     # allowed here. Reasoning tokens count toward max_output_tokens, which is
     # why the output budget below is large.
     openai_reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    # Setting the URL selects OpenCode for summaries. Audio stays on OpenAI.
+    opencode_url: str | None = None
+    opencode_password: SecretStr | None = None
+    opencode_directory: str = "/home/major/tldw-agent"
     llm_timeout_seconds: float = 600.0
     # One HTTP attempt. Two of these (the try plus one SDK retry) fit inside
     # llm_timeout_seconds with room for retry backoff.
@@ -212,6 +218,34 @@ class Settings(BaseSettings):
             return None
         stripped = value.strip()
         return stripped or None
+
+    @field_validator("opencode_url", mode="before")
+    @classmethod
+    def _validate_opencode_url(cls, value: str | None) -> str | None:
+        """Accept a blank setting or a credential-free HTTPS origin."""
+        if value is None or not value.strip():
+            return None
+        url = urlsplit(value.strip())
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("opencode_url must be an HTTPS origin")
+        return url.geturl().rstrip("/")
+
+    @model_validator(mode="after")
+    def _validate_opencode_settings(self) -> Settings:
+        """Require a password and an absolute server path when OpenCode is enabled."""
+        if self.opencode_url:
+            if not self.opencode_password:
+                raise ValueError("TLDW_OPENCODE_PASSWORD is required with TLDW_OPENCODE_URL")
+            if not self.opencode_directory.startswith("/"):
+                raise ValueError("TLDW_OPENCODE_DIRECTORY must be an absolute server path")
+        return self
 
     @field_validator("include_shorts", "include_live", mode="before")
     @classmethod

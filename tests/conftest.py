@@ -127,9 +127,7 @@ def queue_store(tmp_path: Path) -> Iterator[QueueStore]:
 # developer's shell or a CI job cannot leak a value into the assertions. Single
 # source of truth -- test_config.py used to hold its own copy.
 #
-# Kept in sync with the TLDW_-prefixed fields in src/tldw/config.py. The live
-# smoke test in test_worker_takeaways reads TLDW_OPENAI_API_KEY straight from
-# os.environ, so it is intentionally not cleared here.
+# Kept in sync with the TLDW_-prefixed fields in src/tldw/config.py.
 TLDW_ENV_VARS = (
     "TLDW_CALLBACK_URL",
     "TLDW_CHANNELS_FILE",
@@ -144,11 +142,13 @@ TLDW_ENV_VARS = (
     "TLDW_POLL_CAP_SECONDS",
     "TLDW_GIVEUP_SECONDS",
     "TLDW_YTDLP_COOKIES_FILE",
+    "TLDW_OPENAI_API_KEY",
     "TLDW_OPENAI_BASE_URL",
-    "TLDW_OPENAI_MODEL",
-    "TLDW_OPENAI_REASONING_EFFORT",
+    "TLDW_OPENCODE_URL",
+    "TLDW_OPENCODE_PASSWORD",
+    "TLDW_OPENCODE_DIRECTORY",
     "TLDW_LLM_TIMEOUT_SECONDS",
-    "TLDW_LLM_MAX_OUTPUT_TOKENS",
+    "TLDW_LLM_REQUEST_TIMEOUT_SECONDS",
     "TLDW_LLM_MAX_INPUT_CHARS",
     "TLDW_TAKEAWAY_MAX_BULLETS",
     "TLDW_AUDIO_DOWNLOAD_DELAY_SECONDS",

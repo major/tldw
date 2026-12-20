@@ -34,10 +34,11 @@ Enabled controls new subscriptions and routing. A disabled topic can still be
 drainable if its destination exists. Queued work saves topic IDs, not a prompt
 or destination snapshot: processing uses the current prompt and destination for
 that ID. Keep IDs stable and do not rename or reuse them while any backlog
-references them. Every topic uses the same structured output and audio
-transcription pipeline. The API key is required for transcription and the
-worker exits without it. An analysis failure after transcription never posts
-the plain digest. Transient failures retry, up to 3 LLM attempts per video, and
+references them. Every topic uses the same audio transcription pipeline. The API
+key is required for transcription and the worker exits without it. Without
+OpenCode, the worker sends a plain transcript digest. With OpenCode configured,
+the worker posts structured takeaways or a failure notice. Transient analysis
+failures retry, up to 3 LLM attempts per video, and
 then a short failure notice is posted. An empty transcript also produces a
 short title and link notice.
 

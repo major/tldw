@@ -14,11 +14,6 @@ from uuid import uuid4
 
 import httpx2
 from pydantic import ValidationError
-from pydantic_ai.exceptions import (
-    ModelConnectionError,
-    ModelRateLimitError,
-    ModelServerError,
-)
 
 from tldw.config import Settings
 from tldw.llm import SYSTEM_PROMPT, cap_bullets, limit_transcript
@@ -33,8 +28,11 @@ TAKEAWAY_SCHEMA = json.dumps(Takeaways.model_json_schema())
 SESSION_PATH = "/api/session"
 FILE_WRITE_PATH = "/api/experimental/fs/write"
 TRANSCRIPT_LINE_WIDTH = 240
-TRANSIENT_ERRORS = (ModelConnectionError, ModelRateLimitError, ModelServerError)
 logger = logging.getLogger(__name__)
+
+
+class OpenCodeUnavailableError(Exception):
+    """An OpenCode analysis failure that the worker can retry."""
 
 
 async def _request(
@@ -44,12 +42,12 @@ async def _request(
     try:
         response = await client.request(method, path, **kwargs)
     except httpx2.TransportError:
-        raise ModelConnectionError(AGENT, "OpenCode connection failed") from None
+        raise OpenCodeUnavailableError("OpenCode connection failed") from None
     status = response.status_code
     if status == 429:
-        raise ModelRateLimitError(AGENT, "OpenCode rate limit reached")
+        raise OpenCodeUnavailableError("OpenCode rate limit reached")
     if status >= 500:
-        raise ModelServerError(AGENT, f"OpenCode returned HTTP {status}")
+        raise OpenCodeUnavailableError(f"OpenCode returned HTTP {status}")
     if not response.is_success:
         raise ValueError(f"OpenCode returned HTTP {status}")
     return response
@@ -79,7 +77,7 @@ async def _read_reply(
         await asyncio.sleep(POLL_SECONDS)
 
     if messages[0].get("outcome") != "succeeded":
-        raise ModelServerError(AGENT, "OpenCode transcript run did not succeed")
+        raise OpenCodeUnavailableError("OpenCode transcript run did not succeed")
     if len(messages) < 2:
         raise ValueError("OpenCode returned no transcript reply")
     reply = messages[1]
@@ -206,11 +204,11 @@ class OpenCodeAnalyzer:
                         },
                     )
                     reply = await _read_reply(client, session, transcript_path)
-            except (TimeoutError, asyncio.CancelledError, *TRANSIENT_ERRORS):
+            except (TimeoutError, asyncio.CancelledError, OpenCodeUnavailableError):
                 if session:
                     try:
                         await _request(client, "POST", f"{session}/interrupt", timeout=5)
-                    except (ValueError, *TRANSIENT_ERRORS):
+                    except (ValueError, OpenCodeUnavailableError):
                         logger.warning(
                             "Could not interrupt OpenCode transcript session %s", session
                         )

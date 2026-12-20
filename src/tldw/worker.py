@@ -39,15 +39,8 @@ from pathlib import Path
 
 import httpx2
 
-# Lazy imports (PEP 810): ``openai`` exception classes and
-# ``pydantic_ai.exceptions`` are only referenced inside ``except`` clauses
-# below. Eagerly loading ``openai`` here pulls its full client stack
-# (httpx, distro, etc.) at module import time, which is wasted work when
-# the worker is configured without a key (the transcript pipeline refuses
-# to start, so every exception path is dead code in that mode). Defer the
-# load to first reference and let the cost ride with the error path.
+# Load the OpenAI client stack only when needed for transcription.
 lazy import openai
-lazy import pydantic_ai.exceptions
 
 from tldw.audio import (
     CompressError,
@@ -63,8 +56,8 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.llm import SYSTEM_PROMPT, OpenAIAnalyzer, TakeawayAnalyzer, Takeaways
-from tldw.opencode import OpenCodeAnalyzer
+from tldw.llm import SYSTEM_PROMPT, Takeaways
+from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
@@ -113,14 +106,10 @@ def _default_analyze_factory(
     settings: Settings, *, system_prompt: str = SYSTEM_PROMPT
 ) -> AnalyzeFn:
     """Build the production analyzer from settings. Returns a closure."""
-    analyzer: TakeawayAnalyzer = (
-        OpenCodeAnalyzer(settings, system_prompt=system_prompt)
-        if settings.opencode_url
-        else OpenAIAnalyzer(settings, system_prompt=system_prompt)
-    )
+    analyzer = OpenCodeAnalyzer(settings, system_prompt=system_prompt)
 
     async def _analyze(rendered: str, video_id: str, title: str) -> Takeaways:
-        """Adapt the analyzer protocol to the worker's callable signature."""
+        """Adapt the analyzer to the worker's callable signature."""
         return await analyzer.analyze(rendered, video_id=video_id, title=title)
 
     return _analyze
@@ -183,13 +172,11 @@ async def transcript_loop(
     ):
         logger.info("transcript worker skipping: TLDW_DISCORD_WEBHOOK_URL is not set")
         return
-    # The audio backend has no plain-digest fallback without a key: without it,
-    # transcription can never run, so the worker refuses to start.
     if not settings.openai_api_key:
         logger.error("audio backend requires TLDW_OPENAI_API_KEY; worker not starting")
         return
     analyzers: dict[str, AnalyzeFn] | None = None
-    if analyze is None:
+    if analyze is None and settings.opencode_url:
         if registry is None:
             analyze = _default_analyze_factory(settings)
         else:
@@ -233,7 +220,7 @@ async def _run_loop(
     download_audio: DownloadAudioFn,
     compress_audio: CompressAudioFn,
     transcribe: TranscribeFn,
-    analyze: AnalyzeFn,
+    analyze: AnalyzeFn | None,
     send: SendFn,
     send_embeds: SendEmbedsFn,
     registry: TopicRegistry | None = None,
@@ -345,7 +332,7 @@ async def _process_record_audio(
     download_audio: DownloadAudioFn,
     compress_audio: CompressAudioFn,
     transcribe: TranscribeFn,
-    analyze: AnalyzeFn,
+    analyze: AnalyzeFn | None,
     send: SendFn,
     send_embeds: SendEmbedsFn,
     now: float | None = None,
@@ -868,8 +855,8 @@ def _llm_error_line(exc: BaseException) -> str:
     """Build the one-line error notice for an LLM failure.
 
     Only the first line of ``str(exc)`` is kept, stripped and capped at 300
-    characters, because ValidationError and ModelHTTPError messages span several
-    lines. An empty message, such as ``TimeoutError()``, shows only the type name.
+    characters. An empty message, such as ``TimeoutError()``, shows only the
+    type name.
     """
     name = type(exc).__name__
     # 🧭 Strip first, so the first line never starts or ends with blanks.
@@ -886,7 +873,7 @@ async def _llm_and_send_stage(
     store: QueueStore,
     client: httpx2.AsyncClient,
     *,
-    analyze: AnalyzeFn,
+    analyze: AnalyzeFn | None,
     send: SendFn,
     send_embeds: SendEmbedsFn,
     now: float,
@@ -901,7 +888,7 @@ async def _llm_and_send_stage(
     transient one on the final call, posts an error notice that never includes
     transcript text, then marks the record DONE with ``llm_error``. A record that
     already used every attempt skips the LLM and gets the same notice. An empty
-    transcript or a missing key sends the plain digest. A send failure
+    transcript or a missing analyzer sends the plain digest. A send failure
     reschedules without bumping attempts.
     """
 
@@ -951,7 +938,7 @@ async def _llm_and_send_stage(
             )
             await _send_plain(detail="empty_transcript")
             return
-        if settings.openai_api_key:
+        if analyze is not None:
             # 🧭 Checked before the call, so a crash or failed send after the last
             # call cannot start a fourth one.
             if record.llm_attempts >= DEFAULT_MAX_LLM_ATTEMPTS:
@@ -964,9 +951,8 @@ async def _llm_and_send_stage(
                 )
                 return
             logger.info(
-                "handing off to LLM: video=%s backend=%s transcript_chars=%d",
+                "handing off to LLM: video=%s transcript_chars=%d",
                 record.video_id,
-                "opencode" if settings.opencode_url else "openai",
                 len(text),
             )
             # 🧭 Persist the call count before the call, so a crash mid-call still counts.
@@ -975,15 +961,7 @@ async def _llm_and_send_stage(
             _llm_t0 = time.monotonic()
             try:
                 takeaways = await analyze(text, record.video_id, record.title)
-            except (
-                TimeoutError,
-                # 🧭 ModelTimeoutError is a ModelConnectionError, so one entry covers both.
-                pydantic_ai.exceptions.ModelConnectionError,
-                pydantic_ai.exceptions.ModelRateLimitError,
-                pydantic_ai.exceptions.ModelRequestTimeout,
-                pydantic_ai.exceptions.ModelServerError,
-                pydantic_ai.exceptions.ModelUnavailableError,
-            ) as exc:
+            except (TimeoutError, OpenCodeUnavailableError) as exc:
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
                         "LLM call failed for %s with %s; attempt %d of %d, retrying",

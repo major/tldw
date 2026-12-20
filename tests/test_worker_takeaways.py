@@ -10,15 +10,12 @@ persisted rows. No test touches the network or waits on a real sleep.
 from __future__ import annotations
 
 import asyncio
-import os
 import sqlite3
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-import openai
 import httpx2
-import pydantic_ai.exceptions
 import pytest
 from pydantic import ValidationError
 
@@ -30,7 +27,8 @@ from helpers import (
 )
 from tldw.audio import DownloadResult
 from tldw.config import Settings
-from tldw.llm import OpenAIAnalyzer, Takeaways
+from tldw.llm import Takeaways
+from tldw.opencode import OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore
 from tldw.worker import DEFAULT_MAX_LLM_ATTEMPTS, _process_record_audio
 
@@ -221,42 +219,6 @@ async def test_llm_success_sends_embeds_and_marks_done(
 # ---------------------------------------------------------------------------
 
 
-async def test_no_api_key_skips_analysis_and_sends_plain(
-    queue_store: QueueStore, tmp_path: Path
-) -> None:
-    """Without an API key the analyzer never runs and the plain digest is sent."""
-    # Arrange
-    settings = make_settings(
-        tmp_path,
-        discord_webhook_url="https://discord.com/api/webhooks/x/y",
-        openai_api_key=None,
-    )
-    now = 1000.0
-    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
-    sender = CountingSend()
-    embeds_sender = CountingSendEmbeds()
-    analyzer = FakeAnalyze(raises=AssertionError("analyze should not have run"))
-
-    # Act
-    await _run(
-        queue_store,
-        tmp_path,
-        settings=settings,
-        now=now,
-        analyze=analyzer,
-        sender=sender,
-        embeds_sender=embeds_sender,
-    )
-
-    # Assert
-    assert analyzer.calls == 0
-    assert sender.calls == 1
-    assert embeds_sender.calls == 0
-    row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
-    assert row["terminal_state"] == "DONE"
-    assert row["detail"] is None
-
-
 async def test_empty_transcript_skips_analysis_and_sends_plain(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:
@@ -308,19 +270,6 @@ def _validation_error() -> ValidationError:
     raise AssertionError("expected Takeaways validation to fail")
 
 
-def _api_error() -> openai.APIError:
-    """Build a real openai APIError without touching the network."""
-    request = httpx2.Request("POST", "https://api.openai.com/v1")
-    return openai.APIError("boom", request=request, body=None)
-
-
-def _unexpected_model_behavior() -> pydantic_ai.exceptions.UnexpectedModelBehavior:
-    """Build a real UnexpectedModelBehavior without touching the network."""
-    return pydantic_ai.exceptions.UnexpectedModelBehavior(
-        "Model token limit (2048) exceeded before any response was generated."
-    )
-
-
 def _alert_count(path: Path, video_id: str) -> int:
     """Count failure_alerts rows for one video straight from the SQLite file."""
     conn = sqlite3.connect(str(path))
@@ -338,11 +287,9 @@ def _alert_count(path: Path, video_id: str) -> int:
     "exc",
     [
         TimeoutError(),
-        pydantic_ai.exceptions.ModelTimeoutError("gpt-6.2-sol", "request timed out"),
-        pydantic_ai.exceptions.ModelRateLimitError("gpt-6.2-sol", "rate limited"),
-        pydantic_ai.exceptions.ModelServerError("gpt-6.2-sol", "server error"),
+        OpenCodeUnavailableError("OpenCode returned HTTP 503"),
     ],
-    ids=["builtin_timeout", "model_timeout", "rate_limit", "server_error"],
+    ids=["builtin_timeout", "opencode_unavailable"],
 )
 @pytest.mark.parametrize("prior_attempts", [0, 1], ids=["first", "second"])
 async def test_transient_llm_failure_reschedules_without_posting(
@@ -477,20 +424,13 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     ("exc", "expected"),
     [
         (
-            pydantic_ai.exceptions.UnexpectedModelBehavior("bad shape"),
-            "⚠️ Summary failed: UnexpectedModelBehavior: bad shape",
+            ValueError("OpenCode returned invalid takeaway JSON"),
+            "⚠️ Summary failed: ValueError: OpenCode returned invalid takeaway JSON",
         ),
-        (_api_error(), "⚠️ Summary failed: APIError: boom"),
         (_validation_error(), "⚠️ Summary failed: ValidationError"),
-        (
-            pydantic_ai.exceptions.ModelRequestRejectedError(
-                "gpt-6.2-sol", "bad request"
-            ),
-            "⚠️ Summary failed: ModelRequestRejectedError: bad request",
-        ),
         (RuntimeError("weird"), "⚠️ Summary failed: RuntimeError: weird"),
     ],
-    ids=["unexpected_model", "api_error", "validation", "rejected_400", "catch_all"],
+    ids=["invalid_json", "validation", "catch_all"],
 )
 async def test_permanent_llm_failure_posts_error_notice_immediately(
     queue_store: QueueStore, tmp_path: Path, exc: BaseException, expected: str
@@ -532,31 +472,6 @@ async def test_permanent_llm_failure_posts_error_notice_immediately(
     assert row["detail"] == "llm_error"
     # An LLM failure is not a probe, so attempts stays at the cached-path value.
     assert row["attempts"] == 1
-
-
-# ---------------------------------------------------------------------------
-# Live smoke test (opt-in, hits the real gateway)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.live
-@pytest.mark.skipif(
-    not os.environ.get("TLDW_OPENAI_API_KEY"),
-    reason="TLDW_OPENAI_API_KEY not set",
-)
-async def test_live_openai_analyzer_returns_takeaways() -> None:
-    """One real OpenAI request returns three validated takeaways."""
-    settings = Settings(openai_api_key=os.environ["TLDW_OPENAI_API_KEY"])
-    analyzer = OpenAIAnalyzer(settings)
-    transcript = (
-        "[0:00] Welcome to the show.\n"
-        "[0:10] Today we talk about testing.\n"
-        "[0:20] Write the test first, then the code."
-    )
-    result = await analyzer.analyze(
-        transcript, video_id="live-smoke", title="Live smoke test"
-    )
-    assert len(result.items) == 3
 
 
 # ---------------------------------------------------------------------------

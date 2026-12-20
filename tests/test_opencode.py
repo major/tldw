@@ -7,11 +7,10 @@ from pathlib import PurePosixPath
 import httpx2
 import pytest
 from pydantic import ValidationError
-from pydantic_ai.exceptions import ModelServerError
 
 from helpers import make_takeaways
 from tldw.config import Settings
-from tldw.opencode import TRANSCRIPT_LINE_WIDTH, _transcript_file
+from tldw.opencode import OpenCodeUnavailableError, TRANSCRIPT_LINE_WIDTH, _transcript_file
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
@@ -175,7 +174,7 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
         with pytest.raises(ValueError, match="transcript read"):
             await analyze("0123456789cut", "test_video", "Example title")
     elif outcome == "unavailable":
-        with pytest.raises(ModelServerError, match="HTTP 503"):
+        with pytest.raises(OpenCodeUnavailableError, match="HTTP 503"):
             await analyze("0123456789cut", "test_video", "Example title")
         assert requests[-2:] == [
             ("GET", "/api/session/ses_test/message"),

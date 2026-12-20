@@ -56,9 +56,10 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.llm import SYSTEM_PROMPT, Takeaways
+from tldw.llm import SYSTEM_PROMPT
 from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
+from tldw.takeaways import Takeaways
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
 
@@ -187,7 +188,6 @@ async def transcript_loop(
                 for key, topic in registry.topics.items()
                 if topic.webhook_url
             }
-            analyze = next(iter(analyzers.values()))
     if transcribe is None:
         transcribe = _default_transcribe_factory(settings)
     if download_audio is None:
@@ -880,9 +880,6 @@ async def _llm_and_send_stage(
 ) -> None:
     """Run the LLM takeaway path over plain text and deliver the result.
 
-    The audio backend has no timed cues, so the LLM gets the raw transcript and
-    ``snap_timestamps`` is not called: bullets may or may not carry timestamps.
-
     A transient LLM failure reschedules without posting or alerting until
     ``DEFAULT_MAX_LLM_ATTEMPTS`` calls have run. A permanent failure, or a
     transient one on the final call, posts an error notice that never includes
@@ -1005,8 +1002,6 @@ async def _llm_and_send_stage(
                 _bullets,
                 time.monotonic() - _llm_t0,
             )
-            # No cues to snap to: the LLM may return bullets with or without
-            # timestamps, and both render correctly downstream.
             embeds = build_takeaway_embeds(
                 takeaways,
                 video_id=record.video_id,

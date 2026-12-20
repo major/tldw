@@ -24,7 +24,7 @@ from tldw.discord import (
     build_takeaway_embed,
     build_takeaway_embeds,
 )
-from tldw.llm import Takeaway, TakeawayBullet, Takeaways
+from tldw.takeaways import Takeaway, TakeawayBullet, Takeaways
 
 _VIDEO_ID = "dQw4w9WgXcQ"
 _VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -41,9 +41,9 @@ _TIMES_2: list[list[int | None]] = [[0, 15], [60, 75], [120, 135]]
 _TIMES_3: list[list[int | None]] = [[0, 15, 30], [60, 75, 90], [120, 135, 150]]
 
 
-def test_discord_import_keeps_llm_dependencies_lazy() -> None:
-    """Importing Discord does not load the LLM module or its dependencies."""
-    # Arrange: collection imports the LLM module, so use a clean interpreter.
+def test_discord_import_does_not_load_analysis_modules() -> None:
+    """Importing Discord does not load transcript analysis or transcription."""
+    # Arrange: use a clean interpreter to isolate the Discord import.
     source = Path(__file__).resolve().parents[1] / "src"
     probe = dedent("""\
         import sys
@@ -53,14 +53,14 @@ def test_discord_import_keeps_llm_dependencies_lazy() -> None:
         pytest_socket.disable_socket()
         source = Path(sys.argv[1])
         sys.path.insert(0, str(source))
-        forbidden = ("tldw.llm", "openai", "pydantic_ai")
+        forbidden = ("tldw.llm", "tldw.opencode", "openai")
 
         import tldw.discord
         assert Path(tldw.discord.__file__).resolve() == source / "tldw" / "discord.py"
         assert not any(
             name == prefix or name.startswith(prefix + ".")
             for name in sys.modules for prefix in forbidden
-        ), "Discord import loaded LLM dependencies"
+        ), "Discord import loaded transcript analysis or transcription"
         """)
 
     # Act

@@ -34,7 +34,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 import httpx2
@@ -152,6 +152,7 @@ async def transcript_loop(
     compress_audio: CompressAudioFn | None = None,
     transcribe: TranscribeFn | None = None,
     registry: TopicRegistry | None = None,
+    channel_prompts: Mapping[str, str] | None = None,
 ) -> None:
     """Drain the queue forever, one record at a time, until cancelled.
 
@@ -162,9 +163,8 @@ async def transcript_loop(
 
     The default ``send`` and ``send_embeds`` are the real modules; tests inject
     fakes through the keyword arguments. The default ``sleep`` is
-    ``asyncio.sleep``. ``analyze``, ``transcribe``, ``download_audio``, and
-    ``compress_audio`` are resolved once from settings when not injected, so the
-    seams can be faked in tests without touching the network or the filesystem.
+    ``asyncio.sleep``. Production analysis selects briefing instructions for
+    each queued video. The other seams are resolved from settings at startup.
     """
     if not (
         any(t.webhook_url for t in registry.topics.values())
@@ -176,18 +176,6 @@ async def transcript_loop(
     if not settings.openai_api_key:
         logger.error("audio backend requires TLDW_OPENAI_API_KEY; worker not starting")
         return
-    analyzers: dict[str, AnalyzeFn] | None = None
-    if analyze is None and settings.opencode_url:
-        if registry is None:
-            analyze = _default_analyze_factory(settings)
-        else:
-            analyzers = {
-                key: _default_analyze_factory(
-                    settings, system_prompt=topic.system_prompt
-                )
-                for key, topic in registry.topics.items()
-                if topic.webhook_url
-            }
     if transcribe is None:
         transcribe = _default_transcribe_factory(settings)
     if download_audio is None:
@@ -207,7 +195,7 @@ async def transcript_loop(
         send=send,
         send_embeds=send_embeds,
         registry=registry,
-        analyzers=analyzers,
+        channel_prompts=channel_prompts,
     )
 
 
@@ -224,7 +212,7 @@ async def _run_loop(
     send: SendFn,
     send_embeds: SendEmbedsFn,
     registry: TopicRegistry | None = None,
-    analyzers: dict[str, AnalyzeFn] | None = None,
+    channel_prompts: Mapping[str, str] | None = None,
 ) -> None:
     """Run the serial drain loop.
 
@@ -252,15 +240,31 @@ async def _run_loop(
 
         if record is not None:
             try:
+                topic = registry.topics[record.topic_id] if registry is not None else None
                 record_settings = settings
-                if registry is not None:
+                if topic is not None:
                     record_settings = settings.model_copy(
-                        update={
-                            "discord_webhook_url": registry.topics[
-                                record.topic_id
-                            ].webhook_url
-                        }
+                        update={"discord_webhook_url": topic.webhook_url}
                     )
+                record_analyze = analyze
+                if record_analyze is None and settings.opencode_url:
+                    prompt = topic.system_prompt if topic is not None else SYSTEM_PROMPT
+                    channel_prompt = (
+                        channel_prompts.get(record.channel_id) if channel_prompts else None
+                    )
+                    if channel_prompt is not None:
+                        prompt = (
+                            f"{prompt}\n\n"
+                            "Channel-specific priorities. Apply these only where they "
+                            "fit the briefing instructions and output schema:\n"
+                            f"{channel_prompt}"
+                        )
+                        logger.info(
+                            "Selected channel prompt: video=%s channel=%s",
+                            record.video_id,
+                            record.channel_id,
+                        )
+                    record_analyze = _default_analyze_factory(settings, system_prompt=prompt)
                 await _process_record_audio(
                     record,
                     record_settings,
@@ -269,9 +273,7 @@ async def _run_loop(
                     download_audio=download_audio,
                     compress_audio=compress_audio,
                     transcribe=transcribe,
-                    analyze=analyzers[record.topic_id]
-                    if analyzers is not None
-                    else analyze,
+                    analyze=record_analyze,
                     send=send,
                     send_embeds=send_embeds,
                 )

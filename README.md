@@ -44,6 +44,7 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_CHANNELS_FILE` | No | `channels.yaml` | Path to the YAML channel list |
 | `TLDW_CHANNEL_IDS` | No | unset | CSV override for the channel list |
 | `TLDW_TOPICS_FILE` | No | unset | Opt in to topics YAML; conflicts with a nonempty channel CSV |
+| `TLDW_PROMPTS_FILE` | No | unset | YAML mapping of YouTube channel IDs to summary prompt files |
 | `TLDW_HUB_SECRET` | No | unset | HMAC secret for signing deliveries. When set, every incoming notification must carry a matching `X-Hub-Signature: sha1=...` header |
 | `TLDW_DISCORD_WEBHOOK_URL` | No | unset | Legacy Discord destination and default topic destination in the example; without a usable destination the worker does not run |
 | `TLDW_DISCORD_ALERT_USER_ID` | No | unset | Discord user snowflake (17 to 20 digits) to mention for video pipeline failures |
@@ -145,6 +146,24 @@ server workspace, and OpenCode stores the prompt, tool output, and reply
 in the session.
 tldw validates the raw JSON before sending it to Discord. Audio transcription
 still uses the OpenAI settings and requires `TLDW_OPENAI_API_KEY`.
+
+#### Channel-specific takeaways
+
+Set `TLDW_PROMPTS_FILE=prompts.example.yaml` when running from the repository
+root, or `/opt/app-root/src/prompts.example.yaml` when using the container image.
+The [example manifest](prompts.example.yaml) enables the
+[CiovaccoCapital prompt](prompts/ciovacco.md), which prioritizes Chris's market
+view, relative chart evidence, and conditions that would change his view.
+
+Each `channels` entry maps a stable YouTube channel ID to a UTF-8 prompt file
+relative to the manifest. The file adds content priorities to the existing
+trading or topic prompt for matching queued videos; channels without an entry
+get their usual prompt. This works with either the legacy subscription list
+or topic routing. The manifest and files are loaded at startup and can be
+checked offline with `tldw-validate-config`. To edit prompts in a container
+without rebuilding the image, mount the manifest and files read-only with the
+same relative layout. Restart after editing. Leave `TLDW_PROMPTS_FILE` unset
+to disable channel add-ons.
 
 ## Run :rocket:
 

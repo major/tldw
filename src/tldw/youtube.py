@@ -1,11 +1,4 @@
-"""Helpers for building YouTube deep links and readable timestamps.
-
-Both helpers are pure and depend only on the standard library. They live in
-their own module because two upcoming modules need them: the LLM module that
-turns transcript text into timestamped takeaways, and the Discord module that
-renders those takeaways into embeds. Keeping them here means neither module
-has to import the other.
-"""
+"""Helpers for building YouTube deep links and readable timestamps."""
 
 from __future__ import annotations
 

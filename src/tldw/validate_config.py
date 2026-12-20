@@ -10,6 +10,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from tldw.config import Settings, resolve_channel_ids
+from tldw.prompts import PromptsConfigError, load_channel_prompts
 from tldw.topics import TopicConfigError, TopicRegistry, load_topics
 
 
@@ -64,6 +65,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         settings = Settings()
+        load_channel_prompts(settings.prompts_file)
         registry = None
         if settings.topics_file is None:
             sources = resolve_channel_ids(settings)
@@ -104,7 +106,7 @@ def main(argv: list[str] | None = None) -> None:
         exc = sys.exception()
         message = (
             str(exc)
-            if isinstance(exc, TopicConfigError)
+            if isinstance(exc, (TopicConfigError, PromptsConfigError))
             else "invalid configuration or unreadable file"
         )
         parser.exit(1, f"Configuration error: {message}\n")

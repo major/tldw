@@ -39,6 +39,32 @@ _OPENAI_AUDIO_FORMATS: frozenset[str] = frozenset(
 )
 
 
+class YamlMappingError(ValueError):
+    """A YAML mapping contains an invalid or repeated key."""
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """Load YAML without silently overwriting keys."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        """Construct a mapping with a useful line number for invalid keys."""
+        result = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in result
+            except TypeError:
+                raise YamlMappingError(
+                    f"line {key_node.start_mark.line + 1}: invalid mapping key"
+                ) from None
+            if duplicate:
+                raise YamlMappingError(
+                    f"line {key_node.start_mark.line + 1}: duplicate mapping key"
+                )
+            result[key] = self.construct_object(value_node, deep=deep)
+        return result
+
+
 class Settings(BaseSettings):
     """Runtime settings loaded from the TLDW_ environment namespace.
 
@@ -46,6 +72,7 @@ class Settings(BaseSettings):
         TLDW_CALLBACK_URL: URL the hub calls to deliver notifications.
         TLDW_CHANNELS_FILE: path to the YAML channel list.
         TLDW_CHANNEL_IDS: comma-separated channel ids that override the file.
+        TLDW_PROMPTS_FILE: optional YAML map of channel IDs to briefing add-ons.
         TLDW_HUB_SECRET: HMAC secret for signed hub deliveries.
         TLDW_DISCORD_WEBHOOK_URL: webhook URL for transcript-to-Discord delivery.
         TLDW_QUEUE_FILE: path to the SQLite queue database.
@@ -93,6 +120,7 @@ class Settings(BaseSettings):
         default=None, alias="TLDW_CHANNEL_IDS"
     )
     topics_file: Path | None = None
+    prompts_file: Path | None = None
     hub_secret: str | None = None
 
     # Discord webhook delivery.

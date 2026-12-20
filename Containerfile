@@ -14,7 +14,7 @@ WORKDIR /opt/app-root/src
 COPY --chown=0:0 pyproject.toml uv.lock .python-version README.md ./
 COPY --chown=0:0 src ./src
 COPY --chown=0:0 channels.yaml ./
-COPY --chown=0:0 topics.example.yaml ./
+COPY --chown=0:0 topics.example.yaml prompts.example.yaml ./
 COPY --chown=0:0 prompts ./prompts
 
 RUN python3 -m pip install --no-cache-dir uv==0.12.18 \
@@ -73,6 +73,7 @@ WORKDIR /opt/app-root/src
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/.venv /opt/app-root/src/.venv
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/channels.yaml /opt/app-root/src/channels.yaml
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/topics.example.yaml /opt/app-root/src/topics.example.yaml
+COPY --from=builder --chown=1000:1000 /opt/app-root/src/prompts.example.yaml /opt/app-root/src/prompts.example.yaml
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/prompts /opt/app-root/src/prompts
 
 # Deno JavaScript runtime for yt-dlp (see the builder stage comment). Placed in

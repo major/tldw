@@ -12,33 +12,11 @@ from typing import Literal, Mapping
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from tldw.config import _CHANNEL_ID_RE
+from tldw.config import UniqueKeyLoader, YamlMappingError, _CHANNEL_ID_RE
 
 
 class TopicConfigError(ValueError):
     """A safe, operator-facing topic configuration error."""
-
-
-class _Loader(yaml.SafeLoader):
-    """Safe YAML loader that rejects duplicate mapping keys."""
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        """Construct a mapping without silently overwriting keys."""
-        result = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in result
-            except TypeError:
-                raise TopicConfigError(
-                    f"line {key_node.start_mark.line + 1}: invalid mapping key"
-                ) from None
-            if duplicate:
-                raise TopicConfigError(
-                    f"line {key_node.start_mark.line + 1}: duplicate mapping key"
-                )
-            result[key] = self.construct_object(value_node, deep=deep)
-        return result
 
 
 class _Strict(BaseModel):
@@ -144,7 +122,7 @@ def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> Topi
     """Read and validate a topic document, prompts, and active destinations."""
     env = os.environ if environ is None else environ
     try:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_Loader)
+        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
         config = _Config.model_validate(raw)
         # Literal equality considers True equal to 1, so check the type explicitly.
         if type(raw.get("version")) is not int:
@@ -192,7 +170,7 @@ def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> Topi
         raise TopicConfigError(f"{path}: {errors}") from None
     except OSError, UnicodeError:
         raise TopicConfigError(f"{path}: cannot read topics file") from None
-    except TopicConfigError as exc:
+    except (TopicConfigError, YamlMappingError) as exc:
         raise TopicConfigError(f"{path}: {exc}") from None
 
     topics: dict[str, Topic] = {}

@@ -40,6 +40,7 @@ from tldw import worker as tldw_worker
 from tldw.config import Settings
 from tldw.feed import VideoEntry, is_short_url, parse_atom
 from tldw.renderer import format_video_line
+from tldw.prompts import load_channel_prompts
 from tldw.topics import TopicRegistry, load_topics
 
 __all__ = ["create_app", "renewal_delay"]
@@ -223,6 +224,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         """Open the queue, subscribe, run the tasks, and clean up on exit."""
         settings: Settings = app.state.settings
+        channel_prompts = load_channel_prompts(settings.prompts_file)
         if settings.topics_file is not None:
             if any(
                 part.strip()
@@ -277,7 +279,11 @@ def create_app(
             else:
                 app.state.transcript_task = asyncio.create_task(
                     tldw_worker.transcript_loop(
-                        settings, app.state.queue, client, registry=topics
+                        settings,
+                        app.state.queue,
+                        client,
+                        registry=topics,
+                        channel_prompts=channel_prompts,
                     )
                 )
             try:

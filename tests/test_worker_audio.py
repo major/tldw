@@ -1180,6 +1180,50 @@ async def test_transcript_loop_uses_real_compression(
     assert delays == [DEFAULT_RECORD_PACING]
 
 
+async def test_transcript_loop_transcribes_without_opencode(
+    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OpenAI key still enables transcription and plain digest delivery."""
+    settings = make_settings(
+        tmp_path,
+        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        openai_api_key="sk-test",
+        opencode_url=None,
+        audio_dir=tmp_path / "audio",
+        transcribe_model="test-transcribe-model",
+    )
+    _enqueue(queue_store, time.time() - 1)
+    raw = _ready_raw(tmp_path)
+    download = FakeDownload([DownloadResult(ProbeState.READY, str(raw), None)])
+    sender = CountingSend()
+    embeds = CountingSendEmbeds()
+    calls: list[tuple[bytes, str, str]] = []
+
+    async def transcribe_audio(path: Path, **kwargs: Any) -> str:
+        """Capture the audio and credentials sent to the transcription client."""
+        calls.append((path.read_bytes(), kwargs["api_key"], kwargs["model"]))
+        return "hello world"
+
+    monkeypatch.setattr(worker, "transcribe", transcribe_audio)
+
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(asyncio.CancelledError):
+            await transcript_loop(
+                settings, queue_store, client,
+                download_audio=download, compress_audio=FakeCompress(creates=True),
+                send=sender, send_embeds=embeds, sleep=counting_sleep([], cancel_after=1),
+            )
+
+    assert calls == [(b"compressed", "sk-test", "test-transcribe-model")]
+    row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
+    assert Path(row["transcript_path"]).read_text() == "hello world"
+    assert row["terminal_state"] == "DONE"
+    assert row["llm_attempts"] == 0
+    assert len(sender.contents) == 1
+    assert "hello world" in sender.contents[0]
+    assert embeds.calls == 0
+
+
 async def test_transcript_loop_respects_enqueue_delay(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:

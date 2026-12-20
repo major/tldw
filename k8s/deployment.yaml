@@ -63,16 +63,12 @@ spec:
               value: ""
             - name: TLDW_DISCORD_ALERT_USER_ID
               value: "559804419261071363"
-            # LLM takeaway settings. The API key must come from a Secret in
-            # production so it is not exposed in the pod spec. The base URL
-            # and model default to public OpenAI when unset, so they are
-            # hard-coded here for visibility.
+            # Audio transcription settings. Supply the API key from a Secret
+            # in production so it is not exposed in the pod spec.
             - name: TLDW_OPENAI_API_KEY
               value: ""
             - name: TLDW_OPENAI_BASE_URL
               value: "https://api.openai.com/v1"
-            - name: TLDW_OPENAI_MODEL
-              value: "gpt-6.2-sol"
             - name: TLDW_POLL_BASE_SECONDS
               value: "600"
             - name: TLDW_POLL_CAP_SECONDS

@@ -1,42 +1,11 @@
-"""LLM-backed video takeaways for tldw.
-
-This module owns the LLM seam. ``TakeawayAnalyzer`` is the Protocol the worker
-depends on, and ``OpenAIAnalyzer`` is the production implementation that
-talks to the OpenAI Responses API through pydantic-ai's
-``OpenAIResponsesModel``. Keeping the seam behind a Protocol lets the worker
-inject a fake in tests, and lets pydantic-ai's ``FunctionModel`` exercise the
-real Agent, schema validation, and retry loop fully offline.
-
-The worker renders a transcript and passes the resulting string here. This
-module never reads subtitles and never touches Discord: it turns text into
-validated :class:`Takeaways`.
-"""
+"""Shared prompts and helpers for transcript takeaways."""
 
 from __future__ import annotations
 
-import asyncio
 import bisect
 import logging
 from dataclasses import dataclass
-from typing import Any, Protocol
 
-from openai import AsyncOpenAI
-from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse
-from pydantic_ai.models import Model, ModelRequestParameters
-from pydantic_ai.models.wrapper import WrapperModel
-from pydantic_ai.settings import ModelSettings
-
-# Lazy imports (PEP 810): ``pydantic_ai.models.openai`` and
-# ``pydantic_ai.providers.openai`` are only used when the production analyzer
-# actually runs. Tests that inject ``model=...`` never reach the code path,
-# so deferring the import keeps the cold path free of the pydantic-ai model
-# graph and its transitive OpenAI plumbing.
-lazy from pydantic_ai.models.openai import OpenAIResponsesModel
-lazy from pydantic_ai.models.openai import OpenAIResponsesModelSettings
-lazy from pydantic_ai.providers.openai import OpenAIProvider
-
-from tldw.config import Settings
 from tldw.takeaways import BOTTOM_LINE_MAX_CHARS as BOTTOM_LINE_MAX_CHARS
 from tldw.takeaways import BULLET_MAX_CHARS as BULLET_MAX_CHARS
 from tldw.takeaways import MAX_BULLETS as MAX_BULLETS
@@ -53,23 +22,11 @@ __all__ = [
     "TakeawayBullet",
     "Takeaway",
     "Takeaways",
-    "TakeawayAnalyzer",
-    "OpenAIAnalyzer",
     "snap_timestamps",
     "SYSTEM_PROMPT",
 ]
 
 logger = logging.getLogger(__name__)
-
-# Retries when the model returns output that fails schema validation. Two gives
-# the model one chance to correct a bad shape and one to recover from a flake.
-DEFAULT_OUTPUT_RETRIES: int = 2
-
-# 🧭 SDK retries for transient HTTP failures (connection errors, 429, 5xx). Each
-# try is bounded by llm_request_timeout_seconds (240s), so one retry gives two
-# tries inside the 600s llm_timeout_seconds budget. A hung request is abandoned
-# rather than waited on.
-DEFAULT_LLM_MAX_RETRIES: int = 1
 
 # The transcript may arrive with [m:ss] / [h:mm:ss] anchors, or without (the
 # model does the segmenting itself). The prompt asks for timestamps when anchors
@@ -114,14 +71,6 @@ SYSTEM_PROMPT = (
 )
 
 
-class TakeawayAnalyzer(Protocol):
-    """Seam for turning a rendered transcript into structured takeaways."""
-
-    async def analyze(
-        self, transcript: str, *, video_id: str, title: str
-    ) -> Takeaways: ...
-
-
 def limit_transcript(transcript: str, *, video_id: str, max_chars: int) -> str:
     """Apply the transcript-only input cap and log when text is dropped."""
     if len(transcript) > max_chars:
@@ -144,154 +93,6 @@ def cap_bullets(takeaways: Takeaways, cap: int) -> Takeaways:
         for item in takeaways.items
     ]
     return takeaways.model_copy(update={"items": capped_items})
-
-
-class _ResponseLoggingModel(WrapperModel):
-    """Log each nonstreaming response before Agent validation or retries."""
-
-    def __init__(
-        self, wrapped: Model[Any], *, video_id: str, max_output_tokens: int
-    ) -> None:
-        """Keep response numbering and video context local to one analysis."""
-        super().__init__(wrapped)
-        self._video_id = video_id
-        self._max_output_tokens = max_output_tokens
-        self._attempt = 0
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        """Return the unchanged response after logging usage and termination.
-
-        A raised request has no response metadata to report; the worker already
-        logs those failures. SDK-internal transport retries are not counted.
-        """
-        self._attempt += 1
-        response = await self.wrapped.request(
-            messages, model_settings, model_request_parameters
-        )
-        usage = response.usage
-        fraction = (
-            usage.output_tokens / self._max_output_tokens
-            if self._max_output_tokens > 0
-            else None
-        )
-        provider_reason = (response.provider_details or {}).get("finish_reason")
-        level = logging.INFO
-        message = "LLM response"
-        # Usage alone cannot prove truncation, even when it equals the budget.
-        if response.finish_reason == "length" or provider_reason == "max_output_tokens":
-            level = logging.WARNING
-            message = "LLM output token limit reached"
-        elif fraction is not None and fraction >= 0.9:
-            level = logging.WARNING
-            message = "LLM output token usage is near the limit"
-        logger.log(
-            level,
-            message,
-            extra={
-                "event": "llm_response",
-                "video_id": self._video_id,
-                "model": response.model_name or self.wrapped.model_name,
-                "attempt": self._attempt,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                # Reasoning tokens are already included in output_tokens.
-                "reasoning_tokens": usage.details.get("reasoning_tokens"),
-                "max_output_tokens": self._max_output_tokens,
-                "output_budget_fraction": fraction,
-                "finish_reason": response.finish_reason,
-                "provider_finish_reason": provider_reason,
-            },
-        )
-        return response
-
-
-class OpenAIAnalyzer:
-    """Production analyzer backed by OpenAI through pydantic-ai."""
-
-    def __init__(
-        self,
-        settings: Settings,
-        *,
-        model: Model[Any] | None = None,
-        system_prompt: str = SYSTEM_PROMPT,
-    ) -> None:
-        """Store settings and an optional model override used by tests."""
-        self._settings = settings
-        self._model_override = model
-        self._system_prompt = system_prompt
-
-    def _build_client(self) -> AsyncOpenAI:
-        """Build an ``AsyncOpenAI`` client from the configured credentials.
-
-        OpenAI's API only needs the bearer token, so there are no extra
-        session or version headers to thread through. The base URL is
-        configurable so the same analyzer can target OpenAI-compatible
-        gateways when needed.
-
-        Each HTTP request gets its own timeout, and the SDK retries transient
-        failures up to ``DEFAULT_LLM_MAX_RETRIES`` times, so one hung request
-        does not consume the whole takeaway budget.
-        """
-        if not self._settings.openai_api_key:
-            raise ValueError("openai_api_key is required")
-        return AsyncOpenAI(
-            api_key=self._settings.openai_api_key,
-            base_url=self._settings.openai_base_url,
-            timeout=self._settings.llm_request_timeout_seconds,
-            max_retries=DEFAULT_LLM_MAX_RETRIES,
-        )
-
-    async def analyze(
-        self, transcript: str, *, video_id: str, title: str
-    ) -> Takeaways:
-        """Run the LLM and return validated takeaways.
-
-        Oversized transcripts are truncated with a warning rather than
-        rejected; the cap applies to the transcript only, not the title header
-        sent ahead of it. The user message is ``Video title: <title>`` followed
-        by a ``---`` line and the transcript, so the model sees the title. A
-        fresh client is built per call: the worker is serial, so connection
-        reuse is not worth leaking one video's session into another. The
-        per-takeaway bullet cap is applied after validation.
-        """
-        transcript = limit_transcript(
-            transcript, video_id=video_id, max_chars=self._settings.llm_max_input_chars
-        )
-        user_prompt = f"Video title: {title}\n---\n{transcript}"
-
-        async with self._build_client() as client:
-            model = self._model_override or OpenAIResponsesModel(
-                self._settings.openai_model,
-                provider=OpenAIProvider(openai_client=client),
-            )
-            agent = Agent(
-                _ResponseLoggingModel(
-                    model,
-                    video_id=video_id,
-                    max_output_tokens=self._settings.llm_max_output_tokens,
-                ),
-                output_type=Takeaways,
-                system_prompt=self._system_prompt,
-                # 2.54 spells this ``retries``; it controls output validation
-                # retries (there is no ``output_retries`` kwarg in this version).
-                retries=DEFAULT_OUTPUT_RETRIES,
-                model_settings=OpenAIResponsesModelSettings(
-                    max_tokens=self._settings.llm_max_output_tokens,
-                    openai_reasoning_effort=self._settings.openai_reasoning_effort,
-                ),
-            )
-            result = await asyncio.wait_for(
-                agent.run(user_prompt, message_history=[]),
-                timeout=self._settings.llm_timeout_seconds,
-            )
-            takeaways = result.output
-
-        return cap_bullets(takeaways, self._settings.takeaway_max_bullets)
 
 
 @dataclass(frozen=True)

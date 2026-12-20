@@ -240,7 +240,8 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     # Arrange
     registry = load_topics(topic_file)
     settings = make_settings(
-        tmp_path, topics_file=topic_file, discord_webhook_url=None, openai_api_key="key"
+        tmp_path, topics_file=topic_file, discord_webhook_url=None, openai_api_key="key",
+        opencode_url="https://opencode.example.test", opencode_password="test-token",
     )
     store = open_store(tmp_path / "queue.db")
     transcript = tmp_path / "cached.txt"
@@ -276,7 +277,7 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
         if iterations == 2:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(worker, "OpenAIAnalyzer", Analyzer)
+    monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
     # Act
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
@@ -310,6 +311,8 @@ async def test_callback_restart_reassignment_preserves_saved_route(
         callback_url=None,
         discord_webhook_url=None,
         audio_download_delay_seconds=0,
+        opencode_url="https://opencode.example.test",
+        opencode_password="test-token",
     )
     transport = httpx2.MockTransport(lambda _: httpx2.Response(204))
     app = create_app(settings, transport=transport)
@@ -371,7 +374,7 @@ async def test_callback_restart_reassignment_preserves_saved_route(
         if iterations == 2:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(worker, "OpenAIAnalyzer", Analyzer)
+    monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
     worker_settings = settings.model_copy(update={"openai_api_key": "key"})
 
     # Act

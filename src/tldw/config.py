@@ -17,7 +17,6 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlsplit
 
 import yaml
@@ -56,16 +55,13 @@ class Settings(BaseSettings):
         TLDW_POLL_CAP_SECONDS: maximum retry delay for the worker, in seconds.
         TLDW_GIVEUP_SECONDS: stop retrying a video after this many seconds.
         TLDW_YTDLP_COOKIES_FILE: optional Netscape-format cookies file.
-        TLDW_OPENAI_API_KEY: API key for audio transcription and direct OpenAI analysis.
-        TLDW_OPENAI_BASE_URL: base URL for the OpenAI-compatible endpoint.
-        TLDW_OPENAI_MODEL: model name to request from the endpoint.
-        TLDW_OPENAI_REASONING_EFFORT: reasoning effort for takeaways; one of low, medium, high, xhigh, max.
+        TLDW_OPENAI_API_KEY: API key for audio transcription.
+        TLDW_OPENAI_BASE_URL: base URL for the audio transcription API.
         TLDW_OPENCODE_URL: optional HTTPS origin for the OpenCode takeaway backend.
         TLDW_OPENCODE_PASSWORD: server password, required when OpenCode is enabled.
         TLDW_OPENCODE_DIRECTORY: absolute path to the agent workspace on the server.
-        TLDW_LLM_TIMEOUT_SECONDS: overall budget for one takeaway call, including SDK retries.
+        TLDW_LLM_TIMEOUT_SECONDS: overall budget for one takeaway call.
         TLDW_LLM_REQUEST_TIMEOUT_SECONDS: timeout for each HTTP request in a takeaway call.
-        TLDW_LLM_MAX_OUTPUT_TOKENS: max tokens the takeaway model may generate.
         TLDW_LLM_MAX_INPUT_CHARS: hard cap on transcript characters sent to the LLM.
         TLDW_TAKEAWAY_MAX_BULLETS: max bullets kept per takeaway item.
         TLDW_AUDIO_DOWNLOAD_DELAY_SECONDS: delay before the first audio download.
@@ -122,23 +118,15 @@ class Settings(BaseSettings):
     # Optional yt-dlp cookies (Netscape format) for reliability.
     ytdlp_cookies_file: Path | None = None
 
-    # OpenAI credentials for transcription and the default takeaway backend.
+    # OpenAI audio transcription connection settings.
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-6.2-sol"
-    # gpt-6.2-sol rejects "none" and does not support "minimal", so neither is
-    # allowed here. Reasoning tokens count toward max_output_tokens, which is
-    # why the output budget below is large.
-    openai_reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    # Setting the URL selects OpenCode for summaries. Audio stays on OpenAI.
+    # OpenCode summaries are optional. With no URL, send a plain digest.
     opencode_url: str | None = None
     opencode_password: SecretStr | None = None
     opencode_directory: str = "/home/major/tldw-agent"
     llm_timeout_seconds: float = 600.0
-    # One HTTP attempt. Two of these (the try plus one SDK retry) fit inside
-    # llm_timeout_seconds with room for retry backoff.
     llm_request_timeout_seconds: float = Field(default=240.0, gt=0)
-    llm_max_output_tokens: int = 32768
     # Hard cap on transcript characters sent to the LLM. Longer transcripts are
     # truncated with a warning rather than rejected, so one long video cannot
     # fail the whole run.

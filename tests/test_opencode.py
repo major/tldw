@@ -103,6 +103,9 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
                 payload = json.loads(request.content)
                 text = payload["text"]
                 assert "Cover the legal ruling" in text
+                assert "Never invent details" in text
+                assert "exactly 3 takeaways" in text
+                assert "active trader" not in text
                 assert '"timestamp_seconds"' in text
                 assert "Example title" in text
                 assert attachment_name in text

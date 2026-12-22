@@ -5,8 +5,7 @@ from pathlib import Path
 import yaml
 
 from tldw.config import Settings
-from tldw.llm import SYSTEM_PROMPT
-from tldw.prompts import load_channel_prompts
+from tldw.prompts import load_channel_prompts, trading_prompt
 from tldw.topics import load_topics
 from tldw.validate_config import main
 
@@ -24,7 +23,7 @@ def test_example_matches_legacy_sources_and_prompt() -> None:
     )
     # Assert
     assert ids and set(registry.channel_ids) == set(ids)
-    assert registry.topics["default"].system_prompt == SYSTEM_PROMPT
+    assert registry.topics["default"].system_prompt == trading_prompt()
     assert registry.topics["default"]._builtin == "trading"
     assert registry.topics["default"].webhook_env == "TLDW_DISCORD_WEBHOOK_URL"
     assert not registry.topics["legal"].enabled

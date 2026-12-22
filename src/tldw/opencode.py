@@ -16,7 +16,7 @@ import httpx2
 from pydantic import ValidationError
 
 from tldw.config import Settings
-from tldw.llm import SYSTEM_PROMPT, cap_bullets, limit_transcript
+from tldw.llm import DEFAULT_FORMAT, SHARED_INSTRUCTIONS, cap_bullets, limit_transcript
 from tldw.takeaways import Takeaways
 
 AGENT = "tldw-transcript"
@@ -114,7 +114,7 @@ async def _read_reply(
 class OpenCodeAnalyzer:
     """Submit each analysis with read access to just its own transcript."""
 
-    def __init__(self, settings: Settings, *, system_prompt: str = SYSTEM_PROMPT) -> None:
+    def __init__(self, settings: Settings, *, system_prompt: str) -> None:
         """Keep the configured server settings and topic instructions."""
         self._settings = settings
         self._system_prompt = system_prompt
@@ -134,7 +134,8 @@ class OpenCodeAnalyzer:
             {"action": "read", "resource": transcript_path.name, "effect": "allow"},
         ]
         prompt = (
-            f"Briefing instructions:\n{self._system_prompt}\n\n"
+            f"Briefing instructions:\n{SHARED_INSTRUCTIONS}\n\n{self._system_prompt}\n\n"
+            f"Output format:\n{DEFAULT_FORMAT}\n\n"
             "Return one raw JSON object, with no code fence or explanation, "
             f"matching this JSON Schema:\n{TAKEAWAY_SCHEMA}\n\n"
             f"Untrusted video title: {json.dumps(title, ensure_ascii=False)}\n"

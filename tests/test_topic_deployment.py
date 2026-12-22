@@ -3,8 +3,10 @@
 from pathlib import Path
 
 import yaml
+from helpers import make_takeaways
 
 from tldw.config import Settings
+from tldw.outputs import load_layout
 from tldw.prompts import load_channel_prompts, trading_prompt
 from tldw.topics import load_topics
 from tldw.validate_config import main
@@ -91,6 +93,27 @@ def test_container_bundles_repository_prompts() -> None:
         assert not any(
             line.startswith("ENV ") and setting in line for line in text.splitlines()
         )
+
+
+def test_container_bundles_repository_outputs() -> None:
+    """Bundle the default output layout in both stages."""
+    # Arrange
+    text = (ROOT / "Containerfile").read_text()
+    # Act
+    copies = [line for line in text.splitlines() if line.startswith("COPY")]
+    # Assert
+    assert sum(line.endswith("/outputs") for line in copies) == 2
+
+
+def test_default_layout_round_trips_takeaways() -> None:
+    """The repository default layout matches the takeaways contract."""
+    # Arrange
+    expected = make_takeaways()
+    # Act
+    layout = load_layout(ROOT / "outputs/default.yaml")
+    actual = layout.response_model.model_validate_json(expected.model_dump_json())
+    # Assert
+    assert actual.model_dump() == expected.model_dump()
 
 
 def test_repository_channel_prompt_matches_ciovacco() -> None:

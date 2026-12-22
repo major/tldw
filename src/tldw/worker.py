@@ -56,7 +56,7 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.prompts import trading_prompt
+from tldw.prompts import ChannelBriefing, trading_prompt
 from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.takeaways import Takeaways
@@ -152,7 +152,7 @@ async def transcript_loop(
     compress_audio: CompressAudioFn | None = None,
     transcribe: TranscribeFn | None = None,
     registry: TopicRegistry | None = None,
-    channel_prompts: Mapping[str, str] | None = None,
+    channel_prompts: Mapping[str, ChannelBriefing] | None = None,
 ) -> None:
     """Drain the queue forever, one record at a time, until cancelled.
 
@@ -212,7 +212,7 @@ async def _run_loop(
     send: SendFn,
     send_embeds: SendEmbedsFn,
     registry: TopicRegistry | None = None,
-    channel_prompts: Mapping[str, str] | None = None,
+    channel_prompts: Mapping[str, ChannelBriefing] | None = None,
 ) -> None:
     """Run the serial drain loop.
 
@@ -249,8 +249,15 @@ async def _run_loop(
                 record_analyze = analyze
                 if record_analyze is None and settings.opencode_url:
                     prompt = topic.system_prompt if topic is not None else trading_prompt()
+                    channel_briefing = (
+                        channel_prompts.get(record.channel_id)
+                        if channel_prompts
+                        else None
+                    )
                     channel_prompt = (
-                        channel_prompts.get(record.channel_id) if channel_prompts else None
+                        channel_briefing.prompt
+                        if channel_briefing is not None
+                        else None
                     )
                     if channel_prompt is not None:
                         prompt = (

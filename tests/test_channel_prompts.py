@@ -7,10 +7,10 @@ import httpx2
 import pytest
 
 from helpers import make_settings, make_takeaways, make_video_entry
-from tldw import worker
+from tldw import prompts, worker
 from tldw.app import create_app
 from tldw.config import Settings
-from tldw.prompts import trading_prompt
+from tldw.prompts import PromptsConfigError, load_channel_prompts, trading_prompt
 from tldw.queue import open_store
 from tldw.takeaways import Takeaways
 from tldw.validate_config import main
@@ -95,6 +95,44 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
     assert guidance in seen["matched"]
 
 
+def test_channel_manifest_resolves_prompt_and_layout_mappings(tmp_path: Path) -> None:
+    """Resolve string shorthand and prompt/output mappings with local layouts."""
+    (tmp_path / "custom.yaml").write_text(
+        "sections:\n"
+        "  - id: verdict\n"
+        "    type: text\n"
+        "    title: Verdict\n"
+        "    instructions: Summarize.\n"
+        "    max_chars: 100\n"
+        "    header: true\n"
+        "    required: true\n"
+    )
+    guidance = "Explain the relative chart evidence."
+    (tmp_path / "guide.md").write_text(guidance)
+    third = "UCabcdefghijklmnopqrstuv"
+    manifest = tmp_path / "prompts.yaml"
+    manifest.write_text(
+        "channels:\n"
+        f"  {CHANNEL}: guide.md\n"
+        f"  {OTHER}: {{output: custom.yaml}}\n"
+        f"  {third}: {{prompt: guide.md, output: custom.yaml}}\n"
+    )
+
+    resolved = load_channel_prompts(manifest)
+
+    def schema_properties(channel_id: str) -> set[str]:
+        layout = resolved[channel_id].layout
+        return set(layout.response_model.model_json_schema()["properties"])
+
+    assert set(resolved) == {CHANNEL, OTHER, third}
+    assert resolved[CHANNEL].prompt == guidance
+    assert schema_properties(CHANNEL) == {"bottom_line", "watch", "items"}
+    assert resolved[OTHER].prompt is None
+    assert schema_properties(OTHER) == {"verdict"}
+    assert resolved[third].prompt == guidance
+    assert schema_properties(third) == {"verdict"}
+
+
 @pytest.mark.parametrize(
     ("document", "reason"),
     [
@@ -103,6 +141,25 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
         (f"channels:\n  {CHANNEL}: /absolute.md\n", "expected relative path"),
         ("channels:\n  invalid-id: blank.md\n", "invalid channel ID"),
         (f"channels:\n  {CHANNEL}: a.md\n  {CHANNEL}: b.md\n", "duplicate mapping key"),
+        (f"channels:\n  {CHANNEL}: {{}}\n", "expected prompt or output"),
+        (f"channels:\n  {CHANNEL}: {{extra: blank.md}}\n", "unknown key"),
+        (f"channels:\n  {CHANNEL}: []\n", "expected relative path or mapping"),
+        (f"channels:\n  {CHANNEL}: {{prompt: blank.md}}\n", "prompt is blank"),
+        (f"channels:\n  {CHANNEL}: {{prompt: missing.md}}\n", "cannot read prompt"),
+        (
+            f"channels:\n  {CHANNEL}: {{prompt: /absolute.md}}\n",
+            "expected relative path",
+        ),
+        (
+            f"channels:\n  {CHANNEL}: {{output: /absolute.yaml}}\n",
+            "expected relative path",
+        ),
+        (f"channels:\n  {CHANNEL}: {{output: ''}}\n", "expected relative path"),
+        (f"channels:\n  {CHANNEL}: {{output: null}}\n", "expected relative path"),
+        (
+            f"channels:\n  {CHANNEL}: {{prompt: blank.md, output: 3}}\n",
+            "expected relative path",
+        ),
     ],
 )
 async def test_invalid_channel_manifest_rejected_before_startup_and_in_preflight(
@@ -129,3 +186,63 @@ async def test_invalid_channel_manifest_rejected_before_startup_and_in_preflight
     assert not settings.queue_file.exists()
     assert error.value.code == 1
     assert reason in capsys.readouterr().err
+
+
+async def test_bad_channel_output_rejected_before_startup_and_in_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Report a referenced output layout failure before startup and preflight."""
+    manifest = tmp_path / "prompts.yaml"
+    manifest.write_text(f"channels:\n  {CHANNEL}: {{output: bad.yaml}}\n")
+    (tmp_path / "bad.yaml").write_text("sections: [\n")
+    monkeypatch.setenv("TLDW_PROMPTS_FILE", str(manifest))
+    settings = make_settings(tmp_path, callback_url=None)
+    app = create_app(settings)
+
+    with pytest.raises(
+        PromptsConfigError, match=f"channels\\.{CHANNEL}\\.output"
+    ):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Startup should reject the invalid output layout")
+    with pytest.raises(SystemExit) as error:
+        main([])
+
+    assert not settings.queue_file.exists()
+    assert error.value.code == 1
+    assert f"channels.{CHANNEL}.output" in capsys.readouterr().err
+
+
+async def test_bad_default_output_rejected_even_with_empty_channels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Validate the default layout with no channels before startup and preflight."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts/trading.md").write_text("Trading guidance.")
+    (tmp_path / "outputs").mkdir()
+    (tmp_path / "outputs/default.yaml").write_text("sections: [\n")
+    manifest = tmp_path / "prompts.yaml"
+    manifest.write_text("channels: {}\n")
+    monkeypatch.setenv("TLDW_PROMPTS_FILE", str(manifest))
+    prompts.trading_prompt.cache_clear()
+    prompts.default_layout.cache_clear()
+    try:
+        settings = make_settings(tmp_path, callback_url=None)
+        app = create_app(settings)
+
+        with pytest.raises(PromptsConfigError, match="outputs/default.yaml"):
+            async with app.router.lifespan_context(app):
+                pytest.fail("Startup should reject the invalid default layout")
+        with pytest.raises(SystemExit) as error:
+            main([])
+
+        assert not settings.queue_file.exists()
+        assert error.value.code == 1
+        assert "outputs/default.yaml" in capsys.readouterr().err
+    finally:
+        prompts.trading_prompt.cache_clear()
+        prompts.default_layout.cache_clear()

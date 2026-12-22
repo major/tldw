@@ -3,8 +3,10 @@
 from pathlib import Path
 
 import yaml
+from helpers import make_takeaways
 
 from tldw.config import Settings
+from tldw.outputs import load_layout
 from tldw.prompts import load_channel_prompts, trading_prompt
 from tldw.topics import load_topics
 from tldw.validate_config import main
@@ -93,6 +95,27 @@ def test_container_bundles_repository_prompts() -> None:
         )
 
 
+def test_container_bundles_repository_outputs() -> None:
+    """Bundle the default output layout in both stages."""
+    # Arrange
+    text = (ROOT / "Containerfile").read_text()
+    # Act
+    copies = [line for line in text.splitlines() if line.startswith("COPY")]
+    # Assert
+    assert sum(line.endswith("/outputs") for line in copies) == 2
+
+
+def test_default_layout_round_trips_takeaways() -> None:
+    """The repository default layout matches the takeaways contract."""
+    # Arrange
+    expected = make_takeaways()
+    # Act
+    layout = load_layout(ROOT / "outputs/default.yaml")
+    actual = layout.response_model.model_validate_json(expected.model_dump_json())
+    # Assert
+    assert actual.model_dump() == expected.model_dump()
+
+
 def test_repository_channel_prompt_matches_ciovacco() -> None:
     """Resolve the packaged manifest to the intended channel and prompt."""
     manifest = ROOT / Settings().prompts_file
@@ -100,7 +123,8 @@ def test_repository_channel_prompt_matches_ciovacco() -> None:
 
     resolved = load_channel_prompts(manifest)
 
-    assert resolved == {"UC_ywfvIR2JrnMuZt33y7QYQ": prompt}
+    assert set(resolved) == {"UC_ywfvIR2JrnMuZt33y7QYQ"}
+    assert resolved["UC_ywfvIR2JrnMuZt33y7QYQ"].prompt == prompt
 
 
 def test_example_passes_offline_legacy_comparison(monkeypatch, capsys) -> None:

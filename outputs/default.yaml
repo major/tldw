@@ -1,0 +1,28 @@
+sections:
+  - id: bottom_line
+    type: text
+    title: Bottom line
+    required: true
+    header: true
+    max_chars: 300
+    instructions: >
+      One sentence with the overall conclusion and main reason.
+  - id: watch
+    type: bullets
+    title: Watch
+    required: false
+    header: true
+    plain: true
+    max_items: 4
+    instructions: >
+      Up to 4 concrete developments to monitor. Use an empty list when the
+      video gives nothing concrete.
+  - id: items
+    type: takeaways
+    required: true
+    min_items: 3
+    max_items: 3
+    instructions: >
+      Exactly 3 takeaways, most important first. Each takeaway has a title, a
+      summary, and one to five bullets. Summary: one or two sentences that
+      state the conclusion first.

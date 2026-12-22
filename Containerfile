@@ -16,6 +16,7 @@ COPY --chown=0:0 src ./src
 COPY --chown=0:0 channels.yaml ./
 COPY --chown=0:0 topics.example.yaml prompts.yaml ./
 COPY --chown=0:0 prompts ./prompts
+COPY --chown=0:0 outputs ./outputs
 
 RUN python3 -m pip install --no-cache-dir uv==0.12.18 \
     && uv sync --locked --no-dev --no-editable --python python3.15
@@ -75,6 +76,7 @@ COPY --from=builder --chown=1000:1000 /opt/app-root/src/channels.yaml /opt/app-r
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/topics.example.yaml /opt/app-root/src/topics.example.yaml
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/prompts.yaml /opt/app-root/src/prompts.yaml
 COPY --from=builder --chown=1000:1000 /opt/app-root/src/prompts /opt/app-root/src/prompts
+COPY --from=builder --chown=1000:1000 /opt/app-root/src/outputs /opt/app-root/src/outputs
 
 # Deno JavaScript runtime for yt-dlp (see the builder stage comment). Placed in
 # /usr/local/bin so it is on PATH for the non-root runtime user.

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 
+from tldw.config import Settings
 from tldw.llm import SYSTEM_PROMPT
 from tldw.prompts import load_channel_prompts
 from tldw.topics import load_topics
@@ -95,7 +96,7 @@ def test_container_bundles_repository_prompts() -> None:
 
 def test_repository_channel_prompt_matches_ciovacco() -> None:
     """Resolve the packaged manifest to the intended channel and prompt."""
-    manifest = ROOT / "prompts.yaml"
+    manifest = ROOT / Settings().prompts_file
     prompt = (ROOT / "prompts/ciovacco.md").read_text(encoding="utf-8")
 
     resolved = load_channel_prompts(manifest)

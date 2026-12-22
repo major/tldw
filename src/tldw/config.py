@@ -72,7 +72,7 @@ class Settings(BaseSettings):
         TLDW_CALLBACK_URL: URL the hub calls to deliver notifications.
         TLDW_CHANNELS_FILE: path to the YAML channel list.
         TLDW_CHANNEL_IDS: comma-separated channel ids that override the file.
-        TLDW_PROMPTS_FILE: optional YAML map of channel IDs to briefing add-ons.
+        TLDW_PROMPTS_FILE: override the repository channel manifest (prompts.yaml).
         TLDW_HUB_SECRET: HMAC secret for signed hub deliveries.
         TLDW_DISCORD_WEBHOOK_URL: webhook URL for transcript-to-Discord delivery.
         TLDW_QUEUE_FILE: path to the SQLite queue database.
@@ -120,7 +120,7 @@ class Settings(BaseSettings):
         default=None, alias="TLDW_CHANNEL_IDS"
     )
     topics_file: Path | None = None
-    prompts_file: Path | None = None
+    prompts_file: Path = Path("prompts.yaml")
     hub_secret: str | None = None
 
     # Discord webhook delivery.

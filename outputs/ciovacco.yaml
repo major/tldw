@@ -1,0 +1,56 @@
+sections:
+  - id: bottom_line
+    type: text
+    title: Bottom line
+    required: true
+    header: true
+    max_chars: 350
+    instructions: >
+      Answer Chris Ciovacco's main market question with his overall view, level
+      of confidence, and main reason. Separate near-term risk from the
+      longer-term trend when he distinguishes them.
+  - id: relative_performance
+    type: bullets
+    title: "📈 Relative performance"
+    required: false
+    max_items: 15
+    instructions: >
+      One bullet per distinct instrument pair, preserving the speaker's pair
+      order. State the relative direction and timeframe when spoken, and name
+      the outperforming side when supported. Do not infer an absolute decline
+      from relative weakness or make visual-only claims.
+  - id: bullish_evidence
+    type: bullets
+    title: "🟢 Bullish evidence"
+    required: false
+    max_items: 5
+    instructions: >
+      Up to 5 bullish signals Chris cites, with the instrument, what he says
+      changed, and the timeframe when stated. Use only spoken evidence.
+  - id: bearish_evidence
+    type: bullets
+    title: "🔴 Bearish evidence"
+    required: false
+    max_items: 5
+    instructions: >
+      Up to 5 bearish signals or contrary signals Chris gives meaningful
+      weight, with the instrument, change, and timeframe when stated. Use only
+      spoken evidence.
+  - id: historical_context
+    type: text
+    title: "🕰️ Historical context"
+    required: false
+    max_chars: 500
+    instructions: >
+      Explain the historical comparison only when it matters to the thesis:
+      point out the similarities or differences Chris names, and keep the
+      historical result distinct from his assessment of the current market.
+  - id: what_would_change_his_view
+    type: bullets
+    title: "👀 What would change his view"
+    required: false
+    max_items: 5
+    instructions: >
+      Up to 5 concrete developments Chris says would strengthen or weaken his
+      view, including spoken levels or timeframes. Use an empty list when he
+      gives none.

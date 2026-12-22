@@ -7,6 +7,7 @@ fixture files are needed. No test touches the network.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import subprocess
@@ -23,6 +24,12 @@ from tldw.discord import (
     build_header_embed,
     build_takeaway_embed,
     build_takeaway_embeds,
+)
+from tldw.outputs import (
+    BulletsSection,
+    Layout,
+    TakeawaysSection,
+    TextSection,
 )
 from tldw.takeaways import Takeaway, TakeawayBullet, Takeaways
 
@@ -96,16 +103,20 @@ def _briefing(
     )
 
 
-def _build_all(takeaways: Takeaways, **overrides: str) -> list[dict]:
+def _build_all(
+    takeaways: Takeaways,
+    *,
+    video_title: str = _VIDEO_TITLE,
+    channel_name: str = _CHANNEL,
+) -> list[dict]:
     """Build the full four-embed briefing with the shared test video and channel."""
-    kwargs = {
-        "video_id": _VIDEO_ID,
-        "video_url": _VIDEO_URL,
-        "video_title": _VIDEO_TITLE,
-        "channel_name": _CHANNEL,
-    }
-    kwargs.update(overrides)
-    return build_takeaway_embeds(takeaways, **kwargs)
+    return build_takeaway_embeds(
+        takeaways,
+        video_id=_VIDEO_ID,
+        video_url=_VIDEO_URL,
+        video_title=video_title,
+        channel_name=channel_name,
+    )
 
 
 def _build_header(
@@ -150,6 +161,19 @@ def _total_chars(embeds: list[dict]) -> int:
         + len(embed["description"])
         + len(embed.get("footer", {}).get("text", ""))
         for embed in embeds
+    )
+
+
+def _build_custom(layout: Layout, payload: dict) -> list[dict]:
+    """Validate payload against a custom layout and build its embeds."""
+    model = layout.response_model.model_validate_json(json.dumps(payload))
+    return build_takeaway_embeds(
+        model,
+        layout=layout,
+        video_id=_VIDEO_ID,
+        video_url=_VIDEO_URL,
+        video_title=_VIDEO_TITLE,
+        channel_name=_CHANNEL,
     )
 
 
@@ -488,3 +512,286 @@ def test_build_takeaway_embed_works_with_none_timestamps() -> None:
 
     assert _bullet_lines(embed) == ["- Point 0", "- Point 1", "- Point 2"]
     assert "youtu.be" not in embed["description"]
+
+
+# ---------------------------------------------------------------------------
+# Custom layouts
+# ---------------------------------------------------------------------------
+
+
+def test_build_takeaway_embeds_custom_layout_omits_empty_and_keeps_order() -> None:
+    """Populated sections render in layout order with their titles and lists."""
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="verdict",
+                type="text",
+                title="Verdict",
+                header=True,
+                required=True,
+                max_chars=100,
+            ),
+            BulletsSection(
+                id="levels",
+                type="bullets",
+                title="Levels",
+                header=True,
+                max_items=3,
+            ),
+            TextSection(id="note", type="text", title="Note", max_chars=100),
+            BulletsSection(
+                id="plain_list",
+                type="bullets",
+                title="Plain list",
+                plain=True,
+                max_items=3,
+            ),
+            TakeawaysSection(id="items", type="takeaways", max_items=2),
+            TextSection(id="footnote", type="text", title="Footnote", max_chars=100),
+        ]
+    )
+    payload = {
+        "verdict": "Stay cautious",
+        "levels": [
+            {"text": "Support holds", "timestamp_seconds": 65},
+            {"text": "Resistance breaks", "timestamp_seconds": 150},
+        ],
+        "plain_list": ["Alpha", "Beta"],
+        "items": [
+            {
+                "title": "First",
+                "summary": "First summary",
+                "bullets": [
+                    {"text": "First point", "timestamp_seconds": 10}
+                ],
+            },
+            {
+                "title": "Second",
+                "summary": "Second summary",
+                "bullets": [{"text": "Second point"}],
+            },
+        ],
+        "footnote": "Closing note",
+    }
+
+    embeds = _build_custom(layout, payload)
+
+    assert [embed["title"] for embed in embeds] == [
+        f"{_CHANNEL}: {_VIDEO_TITLE}",
+        "Plain list",
+        "1. First",
+        "2. Second",
+        "Footnote",
+    ]
+    assert embeds[0]["url"] == _VIDEO_URL
+    assert all("url" not in embed for embed in embeds[1:])
+    assert embeds[0]["description"] == (
+        "**Verdict:** Stay cautious\n\n"
+        f"**Levels**\n- [1:05](https://youtu.be/{_VIDEO_ID}?t=65) Support holds\n"
+        f"- [2:30](https://youtu.be/{_VIDEO_ID}?t=150) Resistance breaks"
+    )
+    assert embeds[1]["description"] == "- Alpha\n- Beta"
+    assert embeds[2]["description"] == (
+        "First summary\n\n"
+        f"- [0:10](https://youtu.be/{_VIDEO_ID}?t=10) First point"
+    )
+    assert embeds[3]["description"] == "Second summary\n\n- Second point"
+    assert embeds[4]["description"] == "Closing note"
+    assert all("Note" != embed.get("title") for embed in embeds)
+    assert [embed.get("footer") for embed in embeds] == [
+        None,
+        None,
+        None,
+        None,
+        {"text": _CHANNEL},
+    ]
+    assert all(embed.get("description") for embed in embeds)
+
+
+def test_build_takeaway_embeds_first_embed_keeps_video_link_when_header_empty() -> None:
+    """The video title and link stay first even when header sections are omitted."""
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="note", type="text", title="Note", header=True, max_chars=100
+            ),
+            BulletsSection(
+                id="points", type="bullets", title="Points", plain=True, max_items=3
+            ),
+        ]
+    )
+
+    embeds = _build_custom(layout, {"points": ["One"]})
+
+    assert len(embeds) == 2
+    assert embeds[0]["title"] == f"{_CHANNEL}: {_VIDEO_TITLE}"
+    assert embeds[0]["url"] == _VIDEO_URL
+    assert "description" not in embeds[0]
+    assert embeds[1]["title"] == "Points"
+    assert embeds[1]["description"] == "- One"
+    assert embeds[1]["footer"] == {"text": _CHANNEL}
+
+
+def test_build_takeaway_embeds_long_header_preserves_brackets_and_drops_partial_link() -> None:
+    """Header fallback trimming keeps ordinary brackets and removes only a cut link."""
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="summary",
+                type="text",
+                title="Summary",
+                header=True,
+                required=True,
+                max_chars=4096,
+            ),
+            BulletsSection(
+                id="levels",
+                type="bullets",
+                title="Levels",
+                header=True,
+                max_items=1,
+            ),
+        ]
+    )
+    summary = "x" * 4050 + " [example]"
+    payload = {
+        "summary": summary,
+        "levels": [{"text": "Point", "timestamp_seconds": 60}],
+    }
+
+    embeds = _build_custom(layout, payload)
+
+    description = embeds[0]["description"]
+    assert description == f"**Summary:** {summary}\n\n**Levels**..."
+    assert "[example]" in description
+    assert "- [" not in description
+
+
+def test_build_takeaway_embeds_drops_trailing_bullets_for_embed_limit() -> None:
+    """A long bullet list loses whole trailing bullets before it can exceed 4096."""
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="summary",
+                type="text",
+                title="Summary",
+                header=True,
+                required=True,
+                max_chars=100,
+            ),
+            BulletsSection(id="points", type="bullets", title="Points", max_items=20),
+        ]
+    )
+    points = [
+        {"text": f"point-{index:02d}-" + "x" * 190, "timestamp_seconds": index * 10}
+        for index in range(20)
+    ]
+
+    embeds = _build_custom(layout, {"summary": "Brief", "points": points})
+
+    assert len(embeds) == 2
+    description = embeds[1]["description"]
+    assert len(description) <= 4096
+    assert "..." not in description
+    lines = _bullet_lines(embeds[1])
+    assert 1 <= len(lines) < 20
+    assert all(line.endswith("x" * 190) for line in lines)
+    links = re.findall(r"\((https://youtu\.be/[^)]+)\)", description)
+    assert len(links) == len(lines)
+    assert all(
+        re.fullmatch(rf"https://youtu\.be/{_VIDEO_ID}\?t=\d+", link)
+        for link in links
+    )
+    assert all(f"point-{index:02d}-" in description for index in range(len(lines)))
+    assert _total_chars(embeds) <= _DISCORD_LIMIT
+
+
+def test_build_takeaway_embeds_trims_trailing_bullets_for_message_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Custom long lists lose whole trailing bullets to fit Discord's 6000 total."""
+    caplog.set_level(logging.WARNING, logger="tldw.discord")
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="summary",
+                type="text",
+                title="Summary",
+                header=True,
+                required=True,
+                max_chars=100,
+            ),
+            BulletsSection(id="first", type="bullets", title="First", max_items=20),
+            BulletsSection(id="second", type="bullets", title="Second", max_items=20),
+        ]
+    )
+    first = [
+        {"text": f"a{index:02d}-" + "y" * 196, "timestamp_seconds": index * 10}
+        for index in range(20)
+    ]
+    second = [
+        {"text": f"b{index:02d}-" + "z" * 196, "timestamp_seconds": index * 10}
+        for index in range(20)
+    ]
+
+    embeds = _build_custom(layout, {"summary": "Brief", "first": first, "second": second})
+
+    assert len(embeds) == 3
+    assert [embed["title"] for embed in embeds] == [
+        f"{_CHANNEL}: {_VIDEO_TITLE}",
+        "First",
+        "Second",
+    ]
+    assert _total_chars(embeds) <= _DISCORD_LIMIT
+    assert all(len(embed["description"]) <= 4096 for embed in embeds)
+    first_lines = _bullet_lines(embeds[1])
+    second_lines = _bullet_lines(embeds[2])
+    assert 1 <= len(second_lines) < len(first_lines) < 20
+    assert all(line.endswith("y" * 196) for line in first_lines)
+    assert all(line.endswith("z" * 196) for line in second_lines)
+    assert "..." not in embeds[1]["description"]
+    assert "..." not in embeds[2]["description"]
+    assert embeds[2]["footer"] == {"text": _CHANNEL}
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
+def test_build_takeaway_embeds_caps_embeds_at_discord_limit() -> None:
+    """More than ten embeds are capped while keeping order and the last footer."""
+    layout = Layout(
+        sections=[
+            TextSection(
+                id="summary",
+                type="text",
+                title="Summary",
+                header=True,
+                max_chars=100,
+            ),
+            TakeawaysSection(id="items", type="takeaways", max_items=9),
+        ]
+    )
+    items = [
+        Takeaway(
+            title=f"Item {index}",
+            summary="Summary",
+            bullets=[TakeawayBullet(text="Point", timestamp_seconds=0)],
+        )
+        for index in range(12)
+    ]
+    model = layout.response_model.model_construct(summary="Brief", items=items)
+
+    embeds = build_takeaway_embeds(
+        model,
+        layout=layout,
+        video_id=_VIDEO_ID,
+        video_url=_VIDEO_URL,
+        video_title=_VIDEO_TITLE,
+        channel_name=_CHANNEL,
+    )
+
+    assert len(embeds) == 10
+    assert embeds[0]["title"] == f"{_CHANNEL}: {_VIDEO_TITLE}"
+    assert [embed["title"] for embed in embeds[1:]] == [
+        f"{index}. Item {index - 1}" for index in range(1, 10)
+    ]
+    assert embeds[-1]["footer"] == {"text": _CHANNEL}
+    assert all("url" not in embed for embed in embeds[1:])

@@ -6,15 +6,153 @@ from pathlib import PurePosixPath
 
 import httpx2
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from helpers import make_takeaways
 from tldw.config import Settings
-from tldw.opencode import OpenCodeUnavailableError, TRANSCRIPT_LINE_WIDTH, _transcript_file
+from tldw.opencode import (
+    OpenCodeAnalyzer,
+    OpenCodeUnavailableError,
+    TRANSCRIPT_LINE_WIDTH,
+    _transcript_file,
+)
+from tldw.outputs import Layout
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
 EXPECTED_MODEL = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "medium"}
+
+
+def _custom_layout() -> Layout:
+    """Build a non-default layout with optional, standalone, and takeaway lists."""
+    return Layout.model_validate(
+        {
+            "sections": [
+                {
+                    "id": "verdict",
+                    "type": "text",
+                    "title": "Verdict",
+                    "header": True,
+                    "required": True,
+                    "max_chars": 80,
+                    "instructions": "State the verdict in one sentence.",
+                },
+                {
+                    "id": "notes",
+                    "type": "text",
+                    "title": "Notes",
+                    "max_chars": 80,
+                    "instructions": "Add a short note when useful.",
+                },
+                {
+                    "id": "details",
+                    "type": "bullets",
+                    "title": "Details",
+                    "max_items": 3,
+                    "instructions": "List supporting details.",
+                },
+                {
+                    "id": "items",
+                    "type": "takeaways",
+                    "min_items": 1,
+                    "max_items": 2,
+                    "instructions": "Rank the takeaways most important first.",
+                },
+            ]
+        }
+    )
+
+
+async def _analyze_with_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    layout: Layout,
+    reply: dict[str, object],
+) -> tuple[BaseModel, str]:
+    """Run one real HTTP analyzer flow and return its model and prompt text."""
+    settings = Settings(
+        opencode_url="https://opencode.example.test",
+        opencode_password="test-token",
+        takeaway_max_bullets=1,
+    )
+    directory = PurePosixPath("/home/major/tldw-agent")
+    attachment_name = ""
+    prompt_text = ""
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        """Simulate the session, upload, prompt, and completed read flow."""
+        nonlocal attachment_name, prompt_text
+        match request.method, request.url.path:
+            case "POST", "/api/session":
+                payload = json.loads(request.content)
+                attachment_name = payload["permissions"][1]["resource"]
+                return httpx2.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": "ses_custom",
+                            "agent": "tldw-transcript",
+                            "model": EXPECTED_MODEL,
+                            "permissions": payload["permissions"],
+                        }
+                    },
+                )
+            case "POST", "/api/experimental/fs/write":
+                assert request.url.params["path"] == attachment_name
+                return httpx2.Response(
+                    200,
+                    json={"data": {"path": str(directory / attachment_name)}},
+                )
+            case "POST", "/api/session/ses_custom/prompt":
+                prompt_text = json.loads(request.content)["text"]
+                return httpx2.Response(200)
+            case "GET", "/api/session/ses_custom/message":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"type": "idle", "outcome": "succeeded"},
+                            {
+                                "type": "assistant",
+                                "agent": "tldw-transcript",
+                                "finish": "stop",
+                                "content": [{
+                                    "type": "text",
+                                    "text": json.dumps(reply),
+                                }],
+                            },
+                            {
+                                "type": "assistant",
+                                "agent": "tldw-transcript",
+                                "finish": "tool-calls",
+                                "content": [{
+                                    "type": "tool",
+                                    "name": "read",
+                                    "state": {
+                                        "status": "completed",
+                                        "input": {"path": attachment_name},
+                                    },
+                                }],
+                            },
+                        ]
+                    },
+                )
+            case _:
+                pytest.fail(f"Unexpected request: {request.method} {request.url.path}")
+
+    monkeypatch.setattr(
+        httpx2,
+        "AsyncClient",
+        partial(httpx2.AsyncClient, transport=httpx2.MockTransport(respond)),
+    )
+    analyzer = OpenCodeAnalyzer(
+        settings,
+        system_prompt="Custom editorial guidance.",
+        layout=layout,
+    )
+    result = await analyzer.analyze(
+        "Transcript content", video_id="custom_video", title="Custom title"
+    )
+    return result, prompt_text
 
 
 def test_transcript_file_wraps_long_audio_text():
@@ -104,7 +242,11 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
                 text = payload["text"]
                 assert "Cover the legal ruling" in text
                 assert "Never invent details" in text
-                assert "exactly 3 takeaways" in text
+                assert "Exactly 3 takeaways" in text
+                assert "Up to 4 concrete developments" in text
+                assert '"bottom_line"' in text
+                assert '"watch"' in text
+                assert '"items"' in text
                 assert "active trader" not in text
                 assert '"timestamp_seconds"' in text
                 assert "Example title" in text
@@ -185,11 +327,72 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
         ]
     else:
         result = await analyze("0123456789cut", "test_video", "Example title")
-        assert result.bottom_line == takeaways.bottom_line
-        assert result.watch == takeaways.watch
-        assert [item.bullets for item in result.items] == [
-            item.bullets[:1] for item in takeaways.items
-        ]
+        expected = takeaways.model_dump()
+        for item in expected["items"]:
+            item["bullets"] = item["bullets"][:1]
+        assert result.model_dump() == expected
+
+
+async def test_opencode_custom_layout_prompt_validation_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use custom layout instructions and schema, then cap only takeaway bullets."""
+    layout = _custom_layout()
+    reply: dict[str, object] = {
+        "verdict": "Wait for confirmation.",
+        "details": [
+            {"text": "One", "timestamp_seconds": 1},
+            {"text": "Two"},
+            {"text": "Three"},
+        ],
+        "items": [
+            {
+                "title": "First",
+                "summary": "Summary",
+                "bullets": [{"text": "A"}, {"text": "B"}],
+            },
+            {
+                "title": "Second",
+                "summary": "Summary",
+                "bullets": [{"text": "C"}, {"text": "D"}],
+            },
+        ],
+    }
+
+    result, prompt = await _analyze_with_layout(monkeypatch, layout, reply)
+
+    assert "Custom editorial guidance." in prompt
+    assert "Never invent details" in prompt
+    assert "State the verdict in one sentence." in prompt
+    assert "Add a short note when useful." in prompt
+    assert "List supporting details." in prompt
+    assert "Rank the takeaways most important first." in prompt
+    assert '"verdict"' in prompt
+    assert '"details"' in prompt
+    assert '"notes"' in prompt
+    assert '"items"' in prompt
+    assert "Exactly 3 takeaways" not in prompt
+    assert "Up to 4 concrete developments" not in prompt
+
+    dumped = result.model_dump()
+    assert dumped["verdict"] == "Wait for confirmation."
+    assert dumped["notes"] == ""
+    assert len(dumped["details"]) == 3
+    assert [len(item["bullets"]) for item in dumped["items"]] == [1, 1]
+
+
+async def test_opencode_rejects_invalid_custom_layout_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate against the selected model and keep the error free of raw text."""
+    layout = _custom_layout()
+    sentinel = "sentinel invalid reply"
+
+    with pytest.raises(ValueError) as exc:
+        await _analyze_with_layout(monkeypatch, layout, {"notes": sentinel})
+
+    assert str(exc.value) == "OpenCode returned invalid takeaway JSON"
+    assert sentinel not in str(exc.value)
 
 
 @pytest.mark.parametrize(

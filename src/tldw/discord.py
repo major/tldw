@@ -2,11 +2,12 @@
 
 This module has two rendering modes. The regular digest path sends plain
 ``{"content": "..."}`` text: the title, the channel, the watch URL, and the
-first few transcript lines. The LLM-takeaway path sends one message with four
-embeds: a header embed (bottom line and watch list), then one embed per
-takeaway with timestamped deep-link bullets. Plain text has a 2000 character
-cap, so digests are chunked. The embed message has a 6000 character cap across
-all of its embeds, which the embed builders enforce.
+first few transcript lines. The LLM-takeaway path sends one message with
+embeds: first the video header and any populated header sections, then one
+embed per populated layout section or takeaway with timestamped deep-link
+bullets. Plain text has a 2000 character cap, so digests are chunked. The embed
+message has a 6000 character cap across all of its embeds, which the embed
+builders enforce.
 
 Both paths share one retry policy. A 429 is answered with one retry after the
 ``Retry-After`` header (or a default when the header is missing), and any other
@@ -24,7 +25,15 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 import httpx2
+from pydantic import BaseModel
 
+from tldw import prompts
+from tldw.outputs import (
+    BulletsSection,
+    Layout,
+    TakeawaysSection,
+    TextSection,
+)
 from tldw.takeaways import Takeaway, TakeawayBullet, Takeaways
 from tldw.youtube import format_timestamp, youtube_deep_link
 
@@ -63,10 +72,12 @@ DISCORD_MAX_EMBEDS: int = 10
 # embeds in one message.
 DISCORD_MESSAGE_MAX_CHARS: int = 6000
 
-# Discord's per-embed caps for a title and a description.
+# Discord's per-embed caps for a title, description, and footer.
 _EMBED_TITLE_MAX_CHARS: int = 256
 _EMBED_DESCRIPTION_MAX_CHARS: int = 4096
+_EMBED_FOOTER_MAX_CHARS: int = 2048
 _ELLIPSIS: str = "..."
+_DEFAULT_EMBED_COLOR: int = 0x5865F2
 
 # Asking Discord to wait makes the response carry the rate-limit headers,
 # including Retry-After, instead of dropping the message silently.
@@ -251,6 +262,35 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - len(_ELLIPSIS)] + _ELLIPSIS
 
 
+def _strip_incomplete_link(text: str) -> str:
+    """Remove a trailing partial timestamp bullet link, leaving other brackets."""
+    marker = text.rfind("\n- [")
+    if marker == -1:
+        if not text.startswith("- ["):
+            return text
+        start = 0
+    else:
+        start = marker + 1
+    fragment = text[start:]
+    after = fragment[len("- [") :]
+    if after and not after[0].isdigit():
+        return text
+    close_bracket = fragment.find("](")
+    if close_bracket != -1 and ")" in fragment[close_bracket + 2 :]:
+        return text
+    return text[:start].rstrip()
+
+
+def _truncate_safe(text: str, limit: int) -> str:
+    """Truncate text without leaving a dangling markdown link."""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_ELLIPSIS):
+        return text[:limit]
+    prefix = _strip_incomplete_link(text[: limit - len(_ELLIPSIS)])
+    return prefix + _ELLIPSIS
+
+
 def _format_bullet(bullet: TakeawayBullet, video_id: str) -> str:
     """Render one bullet as a Discord markdown line.
 
@@ -266,13 +306,39 @@ def _format_bullet(bullet: TakeawayBullet, video_id: str) -> str:
     return f"- [{ts}]({link}) {bullet.text}"
 
 
+def _format_list_item(item: str | TakeawayBullet, video_id: str) -> str:
+    """Render a plain list item or a typed bullet as a markdown line."""
+    if isinstance(item, str):
+        return f"- {item}"
+    return _format_bullet(item, video_id)
+
+
+def _bullets_description(
+    items: Sequence[str | TakeawayBullet], video_id: str
+) -> str:
+    """Join list items into a markdown bullet block."""
+    return "\n".join(_format_list_item(item, video_id) for item in items)
+
+
+def _text_fragment(title: str, value: str) -> str:
+    """Style a text section for the shared header embed."""
+    return f"**{title}:** {value}"
+
+
+def _bullets_fragment(
+    title: str, items: Sequence[str | TakeawayBullet], video_id: str
+) -> str:
+    """Style a bullet section for the shared header embed."""
+    return f"**{title}**\n{_bullets_description(items, video_id)}"
+
+
 def build_header_embed(
     takeaways: Takeaways,
     *,
     video_url: str,
     video_title: str,
     channel_name: str,
-    color: int = 0x5865F2,
+    color: int = _DEFAULT_EMBED_COLOR,
 ) -> dict[str, Any]:
     """Build the briefing header embed: the bottom line and the watch list.
 
@@ -281,10 +347,9 @@ def build_header_embed(
     they follow under a bold **Watch** heading as a bullet list. The header has
     no footer because the channel name already appears in the title.
     """
-    description = f"**Bottom line:** {takeaways.bottom_line}"
+    description = _text_fragment("Bottom line", takeaways.bottom_line)
     if takeaways.watch:
-        watch_md = "\n".join(f"- {item}" for item in takeaways.watch)
-        description += f"\n\n**Watch**\n{watch_md}"
+        description += f"\n\n{_bullets_fragment('Watch', takeaways.watch, '')}"
     return {
         "title": _truncate(f"{channel_name}: {video_title}", _EMBED_TITLE_MAX_CHARS),
         "url": video_url,
@@ -293,12 +358,20 @@ def build_header_embed(
     }
 
 
+def _takeaway_description(
+    summary: str, bullets: Sequence[TakeawayBullet], video_id: str
+) -> str:
+    """Render a takeaway summary followed by its supporting bullets."""
+    bullets_md = "\n".join(_format_bullet(b, video_id) for b in bullets)
+    return f"{summary}\n\n{bullets_md}" if bullets_md else summary
+
+
 def build_takeaway_embed(
     takeaway: Takeaway,
     *,
     video_id: str,
     index: int,
-    color: int = 0x5865F2,
+    color: int = _DEFAULT_EMBED_COLOR,
 ) -> dict[str, Any]:
     """Build the Discord embed for one takeaway.
 
@@ -313,8 +386,9 @@ def build_takeaway_embed(
     first embed's text, so a shared video url hid every takeaway behind the
     header. Only the header embed links to the video.
     """
-    bullets_md = "\n".join(_format_bullet(b, video_id) for b in takeaway.bullets)
-    description = f"{takeaway.summary}\n\n{bullets_md}" if bullets_md else takeaway.summary
+    description = _takeaway_description(
+        takeaway.summary, takeaway.bullets, video_id
+    )
     return {
         "title": _truncate(f"{index}. {takeaway.title}", _EMBED_TITLE_MAX_CHARS),
         "description": _truncate(description, _EMBED_DESCRIPTION_MAX_CHARS),
@@ -336,35 +410,203 @@ def _message_chars(embeds: Sequence[dict[str, Any]]) -> int:
     return total
 
 
-def _assemble_embeds(
-    header: dict[str, Any],
-    items: Sequence[Takeaway],
+def _nonblank_text(value: object) -> bool:
+    """Return whether a section value holds visible text."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _copy_layout_values(
+    takeaways: BaseModel, layout: Layout
+) -> dict[str, Any]:
+    """Copy layout section values so trimming never mutates the model."""
+    values: dict[str, Any] = {}
+    for section in layout.sections:
+        value = getattr(takeaways, section.id, None)
+        if isinstance(section, TextSection):
+            values[section.id] = value if isinstance(value, str) else ""
+        elif isinstance(value, Sequence) and not isinstance(value, str):
+            values[section.id] = list(value)
+        else:
+            values[section.id] = []
+    return values
+
+
+def _header_description(
+    layout: Layout, values: dict[str, Any], video_id: str
+) -> str:
+    """Combine populated header sections in layout order."""
+    fragments: list[str] = []
+    for section in layout.sections:
+        if not section.header:
+            continue
+        if isinstance(section, TextSection):
+            value = values[section.id]
+            if _nonblank_text(value):
+                fragments.append(_text_fragment(section.title, value))
+        elif isinstance(section, BulletsSection):
+            items = values[section.id]
+            if items:
+                fragments.append(
+                    _bullets_fragment(section.title, items, video_id)
+                )
+    return "\n\n".join(fragments)
+
+
+def _pop_trailing_list_item(
+    layout: Layout,
+    values: dict[str, Any],
+    *,
+    header_only: bool = False,
+) -> bool:
+    """Drop one whole trailing bullet from the last qualifying list section."""
+    for section in reversed(layout.sections):
+        if not isinstance(section, BulletsSection):
+            continue
+        if header_only and not section.header:
+            continue
+        items = values[section.id]
+        if len(items) > 1:
+            items.pop()
+            return True
+    return False
+
+
+def _build_header_embed_from_layout(
+    layout: Layout,
+    values: dict[str, Any],
     *,
     video_id: str,
+    video_url: str,
+    video_title: str,
     channel_name: str,
-) -> list[dict[str, Any]]:
-    """Return the header followed by one embed per takeaway, footer on the last.
+) -> tuple[dict[str, Any], bool]:
+    """Build the first embed: video title and link plus header sections."""
+    trimmed = False
+    description = _header_description(layout, values, video_id)
+    while len(description) > _EMBED_DESCRIPTION_MAX_CHARS:
+        if not _pop_trailing_list_item(layout, values, header_only=True):
+            description = _truncate_safe(
+                description, _EMBED_DESCRIPTION_MAX_CHARS
+            )
+            trimmed = True
+            break
+        trimmed = True
+        description = _header_description(layout, values, video_id)
+    embed: dict[str, Any] = {
+        "title": _truncate(f"{channel_name}: {video_title}", _EMBED_TITLE_MAX_CHARS),
+        "url": video_url,
+    }
+    if description:
+        embed["description"] = description
+    embed["color"] = _DEFAULT_EMBED_COLOR
+    return embed, trimmed
 
-    Takes the takeaways as a plain sequence so the trimming loop can rebuild the
-    embeds with fewer bullets without changing the model itself.
-    """
-    embeds = [header]
-    embeds.extend(
-        build_takeaway_embed(item, video_id=video_id, index=i + 1)
-        for i, item in enumerate(items)
+
+def _section_embed(title: str, description: str) -> dict[str, Any]:
+    """Build one non-header layout section embed."""
+    return {
+        "title": _truncate(title, _EMBED_TITLE_MAX_CHARS),
+        "description": description,
+        "color": _DEFAULT_EMBED_COLOR,
+    }
+
+
+def _render_layout_embeds(
+    layout: Layout,
+    values: dict[str, Any],
+    *,
+    video_id: str,
+    video_url: str,
+    video_title: str,
+    channel_name: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Render every populated layout section as Discord embeds."""
+    header, trimmed = _build_header_embed_from_layout(
+        layout,
+        values,
+        video_id=video_id,
+        video_url=video_url,
+        video_title=video_title,
+        channel_name=channel_name,
     )
-    embeds[-1]["footer"] = {"text": channel_name}
-    return embeds
+    embeds: list[dict[str, Any]] = [header]
+    for section in layout.sections:
+        if section.header:
+            continue
+        if isinstance(section, TextSection):
+            value = values[section.id]
+            if not _nonblank_text(value):
+                continue
+            description = value
+            if len(description) > _EMBED_DESCRIPTION_MAX_CHARS:
+                description = _truncate_safe(
+                    description, _EMBED_DESCRIPTION_MAX_CHARS
+                )
+                trimmed = True
+            embeds.append(_section_embed(section.title, description))
+        elif isinstance(section, BulletsSection):
+            items = values[section.id]
+            if not items:
+                continue
+            while (
+                len(items) > 1
+                and len(_bullets_description(items, video_id))
+                > _EMBED_DESCRIPTION_MAX_CHARS
+            ):
+                items.pop()
+                trimmed = True
+            description = _bullets_description(items, video_id)
+            if len(description) > _EMBED_DESCRIPTION_MAX_CHARS:
+                description = _truncate_safe(
+                    description, _EMBED_DESCRIPTION_MAX_CHARS
+                )
+                trimmed = True
+            embeds.append(_section_embed(section.title, description))
+        elif isinstance(section, TakeawaysSection):
+            for index, item in enumerate(values[section.id]):
+                embeds.append(
+                    build_takeaway_embed(
+                        item, video_id=video_id, index=index + 1
+                    )
+                )
+    if len(embeds) > DISCORD_MAX_EMBEDS:
+        embeds = embeds[:DISCORD_MAX_EMBEDS]
+        trimmed = True
+    embeds[-1]["footer"] = {
+        "text": _truncate(channel_name, _EMBED_FOOTER_MAX_CHARS)
+    }
+    return embeds, trimmed
 
 
-def _richest_index(items: Sequence[Takeaway]) -> int | None:
-    """Return the index of the takeaway with the most bullets, or ``None``.
+def _richest_takeaway(
+    layout: Layout, values: dict[str, Any]
+) -> tuple[str, int] | None:
+    """Return the section id and index of the takeaway with the most bullets."""
+    best: tuple[str, int] | None = None
+    best_bullets = 1
+    for section in layout.sections:
+        if not isinstance(section, TakeawaysSection):
+            continue
+        for index, item in enumerate(values[section.id]):
+            count = len(item.bullets)
+            if count > best_bullets:
+                best = (section.id, index)
+                best_bullets = count
+    return best
 
-    Returns ``None`` when every takeaway is down to one bullet. A takeaway is
-    never trimmed below one bullet, so there is nothing left to drop.
-    """
-    index = max(range(len(items)), key=lambda i: len(items[i].bullets))
-    return index if len(items[index].bullets) > 1 else None
+
+def _drop_takeaway_bullet(
+    layout: Layout, values: dict[str, Any]
+) -> bool:
+    """Drop one bullet from the takeaway with the most bullets."""
+    found = _richest_takeaway(layout, values)
+    if found is None:
+        return False
+    section_id, index = found
+    items = values[section_id]
+    item = items[index]
+    items[index] = item.model_copy(update={"bullets": item.bullets[:-1]})
+    return True
 
 
 def _truncate_longest_descriptions(embeds: list[dict[str, Any]]) -> None:
@@ -375,77 +617,77 @@ def _truncate_longest_descriptions(embeds: list[dict[str, Any]]) -> None:
     and keeps an ellipsis. It stops early when no description can shrink, which
     only happens when titles and footers alone exceed the cap.
     """
-    overflow = _message_chars(embeds) - DISCORD_MESSAGE_MAX_CHARS
-    while overflow > 0:
-        longest = max(embeds, key=lambda embed: len(embed["description"]))
-        description = longest["description"]
+    while _message_chars(embeds) > DISCORD_MESSAGE_MAX_CHARS:
+        longest = max(
+            embeds, key=lambda embed: len(embed.get("description", ""))
+        )
+        description = longest.get("description", "")
+        overflow = _message_chars(embeds) - DISCORD_MESSAGE_MAX_CHARS
         cut = min(overflow, len(description) - len(_ELLIPSIS))
         if cut <= 0:
             return
         keep = len(description) - cut - len(_ELLIPSIS)
-        longest["description"] = description[:keep] + _ELLIPSIS
-        overflow -= cut
+        prefix = _strip_incomplete_link(description[:keep])
+        longest["description"] = prefix + _ELLIPSIS
 
 
 def build_takeaway_embeds(
-    takeaways: Takeaways,
+    takeaways: BaseModel,
     *,
+    layout: Layout | None = None,
     video_id: str,
     video_url: str,
     video_title: str,
     channel_name: str,
 ) -> list[dict[str, Any]]:
-    """Build the briefing as Discord embeds: the header, then one per takeaway.
+    """Build the briefing as Discord embeds from a layout and response model.
 
-    The result fits within ``DISCORD_MESSAGE_MAX_CHARS``. When it does not,
-    bullets are dropped one at a time from the takeaway with the most bullets,
-    so summaries stay intact and every takeaway keeps at least one bullet. Only
-    when every takeaway is down to one bullet are descriptions cut with an
-    ellipsis. A WARNING is logged whenever any trimming happens.
+    The first embed always carries the clickable video title. Populated header
+    sections are combined in it, and each populated non-header section follows
+    in layout order. The result fits within ten embeds, per-embed description
+    limits, and ``DISCORD_MESSAGE_MAX_CHARS``. Trimmed bullets are removed whole
+    before any description is cut, and a WARNING is logged when trimming occurs.
     """
-    header = build_header_embed(
-        takeaways,
+    resolved_layout = layout if layout is not None else prompts.default_layout()
+    values = _copy_layout_values(takeaways, resolved_layout)
+    embeds, trimmed = _render_layout_embeds(
+        resolved_layout,
+        values,
+        video_id=video_id,
         video_url=video_url,
         video_title=video_title,
         channel_name=channel_name,
     )
-    items = list(takeaways.items)
-    embeds = _assemble_embeds(
-        header,
-        items,
-        video_id=video_id,
-        channel_name=channel_name,
-    )
     original_chars = _message_chars(embeds)
-    if original_chars <= DISCORD_MESSAGE_MAX_CHARS:
-        return embeds
 
     while _message_chars(embeds) > DISCORD_MESSAGE_MAX_CHARS:
-        index = _richest_index(items)
-        if index is None:
+        if not (
+            _drop_takeaway_bullet(resolved_layout, values)
+            or _pop_trailing_list_item(resolved_layout, values)
+        ):
             break
-        items[index] = items[index].model_copy(
-            update={"bullets": items[index].bullets[:-1]}
-        )
-        embeds = _assemble_embeds(
-            header,
-            items,
+        embeds, render_trimmed = _render_layout_embeds(
+            resolved_layout,
+            values,
             video_id=video_id,
+            video_url=video_url,
+            video_title=video_title,
             channel_name=channel_name,
         )
+        trimmed = trimmed or render_trimmed
 
-    # Edge case: every takeaway is at one bullet and the message is still over
-    # the cap. This happens with a long bottom line, a long watch list, or an
-    # unusually long channel name. Cutting text is the last resort.
-    _truncate_longest_descriptions(embeds)
+    if _message_chars(embeds) > DISCORD_MESSAGE_MAX_CHARS:
+        _truncate_longest_descriptions(embeds)
+        trimmed = True
 
-    logger.warning(
-        "discord briefing for video=%s trimmed from %d to %d chars (limit %d)",
-        video_id,
-        original_chars,
-        _message_chars(embeds),
-        DISCORD_MESSAGE_MAX_CHARS,
-    )
+    if trimmed or original_chars > DISCORD_MESSAGE_MAX_CHARS:
+        logger.warning(
+            "discord briefing for video=%s trimmed from %d to %d chars (limit %d)",
+            video_id,
+            original_chars,
+            _message_chars(embeds),
+            DISCORD_MESSAGE_MAX_CHARS,
+        )
     return embeds
 
 

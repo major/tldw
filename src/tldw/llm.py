@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, cast
 
+from pydantic import BaseModel
+
+from tldw.outputs import Layout, TakeawaysSection
 from tldw.takeaways import BOTTOM_LINE_MAX_CHARS as BOTTOM_LINE_MAX_CHARS
 from tldw.takeaways import BULLET_MAX_CHARS as BULLET_MAX_CHARS
 from tldw.takeaways import MAX_BULLETS as MAX_BULLETS
@@ -20,20 +24,11 @@ __all__ = [
     "Takeaway",
     "Takeaways",
     "SHARED_INSTRUCTIONS",
-    "DEFAULT_FORMAT",
+    "format_layout",
+    "cap_bullets",
 ]
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_FORMAT = (
-    "Return a bottom_line, a watch list, and exactly 3 takeaways, most important "
-    "first.\n"
-    "bottom_line: one sentence with the overall conclusion and main reason.\n"
-    "watch: up to 4 concrete developments to monitor. Use an empty list when "
-    "the video gives nothing concrete.\n"
-    "Each takeaway has a title, a summary, and one to five bullets.\n"
-    "Summary: one or two sentences that state the conclusion first.\n"
-)
 
 SHARED_INSTRUCTIONS = (
     "Skip filler, sponsor reads, channel plugs, and requests to like or subscribe.\n"
@@ -46,6 +41,20 @@ SHARED_INSTRUCTIONS = (
     "Always write every field in US English, even when the transcript is in "
     "another language."
 )
+
+
+def format_layout(layout: Layout) -> str:
+    """Render selected layout section instructions for the model prompt."""
+    lines: list[str] = []
+    for section in layout.sections:
+        title = f" ({section.title})" if section.title else ""
+        requirement = "required" if section.required else "optional; omit when empty"
+        line = f"- {section.id}{title}: {section.type}, {requirement}"
+        instructions = section.instructions.strip()
+        if instructions:
+            line += f". {instructions}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def limit_transcript(transcript: str, *, video_id: str, max_chars: int) -> str:
@@ -61,12 +70,17 @@ def limit_transcript(transcript: str, *, video_id: str, max_chars: int) -> str:
     return transcript
 
 
-def cap_bullets(takeaways: Takeaways, cap: int) -> Takeaways:
-    """Cap the bullets per item while preserving the briefing header."""
+def cap_bullets(response: BaseModel, cap: int, layout: Layout) -> BaseModel:
+    """Cap bullets inside takeaways sections without touching standalone lists."""
     if cap <= 0:
-        return takeaways
-    capped_items = [
-        item.model_copy(update={"bullets": item.bullets[:cap]})
-        for item in takeaways.items
-    ]
-    return takeaways.model_copy(update={"items": capped_items})
+        return response
+    updates: dict[str, Any] = {}
+    for section in layout.sections:
+        if not isinstance(section, TakeawaysSection):
+            continue
+        items = cast(list[Takeaway], getattr(response, section.id))
+        updates[section.id] = [
+            item.model_copy(update={"bullets": item.bullets[:cap]})
+            for item in items
+        ]
+    return response.model_copy(update=updates) if updates else response

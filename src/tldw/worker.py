@@ -38,6 +38,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 import httpx2
+from pydantic import BaseModel
 
 # Load the OpenAI client stack only when needed for transcription.
 lazy import openai
@@ -56,10 +57,10 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.prompts import ChannelBriefing, trading_prompt
+from tldw.outputs import Layout
+from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
 from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
-from tldw.takeaways import Takeaways
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
 
@@ -90,8 +91,8 @@ DEFAULT_MAX_LLM_ATTEMPTS: int = 3
 SleepFn = Callable[[float], Awaitable[None]]
 SendFn = Callable[..., Awaitable[None]]
 SendEmbedsFn = Callable[..., Awaitable[None]]
-AnalyzeFn = Callable[[str, str, str], Awaitable[Takeaways]]
-"""Signature: (rendered_transcript, video_id, title) -> Takeaways."""
+AnalyzeFn = Callable[[str, str, str], Awaitable[BaseModel]]
+"""Signature: (rendered_transcript, video_id, title) -> BaseModel."""
 DownloadAudioFn = Callable[..., DownloadResult]
 """Signature mirrors the real download; the real call is kwarg-only, tests inject the same shape."""
 CompressAudioFn = Callable[..., Path]
@@ -104,12 +105,12 @@ fakes via the same shape."""
 
 
 def _default_analyze_factory(
-    settings: Settings, *, system_prompt: str
+    settings: Settings, *, system_prompt: str, layout: Layout | None = None
 ) -> AnalyzeFn:
     """Build the production analyzer from settings. Returns a closure."""
-    analyzer = OpenCodeAnalyzer(settings, system_prompt=system_prompt)
+    analyzer = OpenCodeAnalyzer(settings, system_prompt=system_prompt, layout=layout)
 
-    async def _analyze(rendered: str, video_id: str, title: str) -> Takeaways:
+    async def _analyze(rendered: str, video_id: str, title: str) -> BaseModel:
         """Adapt the analyzer to the worker's callable signature."""
         return await analyzer.analyze(rendered, video_id=video_id, title=title)
 
@@ -246,14 +247,19 @@ async def _run_loop(
                     record_settings = settings.model_copy(
                         update={"discord_webhook_url": topic.webhook_url}
                     )
+                channel_briefing = (
+                    channel_prompts.get(record.channel_id)
+                    if channel_prompts
+                    else None
+                )
+                layout = (
+                    channel_briefing.layout
+                    if channel_briefing is not None
+                    else default_layout()
+                )
                 record_analyze = analyze
                 if record_analyze is None and settings.opencode_url:
                     prompt = topic.system_prompt if topic is not None else trading_prompt()
-                    channel_briefing = (
-                        channel_prompts.get(record.channel_id)
-                        if channel_prompts
-                        else None
-                    )
                     channel_prompt = (
                         channel_briefing.prompt
                         if channel_briefing is not None
@@ -271,7 +277,9 @@ async def _run_loop(
                             record.video_id,
                             record.channel_id,
                         )
-                    record_analyze = _default_analyze_factory(settings, system_prompt=prompt)
+                    record_analyze = _default_analyze_factory(
+                        settings, system_prompt=prompt, layout=layout
+                    )
                 await _process_record_audio(
                     record,
                     record_settings,
@@ -283,6 +291,7 @@ async def _run_loop(
                     analyze=record_analyze,
                     send=send,
                     send_embeds=send_embeds,
+                    layout=layout,
                 )
             except Exception as exc:
                 logger.warning(
@@ -344,6 +353,7 @@ async def _process_record_audio(
     analyze: AnalyzeFn | None,
     send: SendFn,
     send_embeds: SendEmbedsFn,
+    layout: Layout | None = None,
     now: float | None = None,
 ) -> None:
     """Process one record through the audio pipeline.
@@ -485,6 +495,7 @@ async def _process_record_audio(
         analyze=analyze,
         send=send,
         send_embeds=send_embeds,
+        layout=layout,
         now=now,
     )
 
@@ -886,6 +897,7 @@ async def _llm_and_send_stage(
     send: SendFn,
     send_embeds: SendEmbedsFn,
     now: float,
+    layout: Layout | None = None,
 ) -> None:
     """Run the LLM takeaway path over plain text and deliver the result.
 
@@ -966,7 +978,7 @@ async def _llm_and_send_stage(
             attempt = record.llm_attempts + 1
             _llm_t0 = time.monotonic()
             try:
-                takeaways = await analyze(text, record.video_id, record.title)
+                response = await analyze(text, record.video_id, record.title)
             except (TimeoutError, OpenCodeUnavailableError) as exc:
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
@@ -1003,20 +1015,18 @@ async def _llm_and_send_stage(
                 )
                 await _send_llm_error(_llm_error_line(exc))
                 return
-            _bullets = sum(len(t.bullets) for t in takeaways.items)
             logger.info(
-                "LLM returned: video=%s takeaways=%d bullets=%d duration_s=%.2f",
+                "LLM returned: video=%s duration_s=%.2f",
                 record.video_id,
-                len(takeaways.items),
-                _bullets,
                 time.monotonic() - _llm_t0,
             )
             embeds = build_takeaway_embeds(
-                takeaways,
+                response,
                 video_id=record.video_id,
                 video_url=record.url,
                 video_title=record.title,
                 channel_name=record.channel_name,
+                layout=layout,
             )
             logger.info(
                 "calling discord: video=%s kind=embeds embed_count=%d",

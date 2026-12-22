@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
-from tldw.llm import DEFAULT_FORMAT, SHARED_INSTRUCTIONS
-from tldw.prompts import trading_prompt
+from tldw.llm import (
+    SHARED_INSTRUCTIONS,
+    cap_bullets,
+    format_layout,
+)
+from tldw.outputs import Layout
+from tldw.prompts import default_layout, trading_prompt
 from tldw.takeaways import (
     BULLET_MAX_CHARS,
     MAX_WATCH_ITEMS,
@@ -102,19 +109,110 @@ def test_system_prompt_mentions_optional_timestamps() -> None:
     assert "US English" in SHARED_INSTRUCTIONS
 
 
-@pytest.mark.parametrize(
-    "rule",
-    [
-        "bottom_line",
-        "watch",
-    ],
-)
-def test_system_prompt_contains_briefing_rule(rule: str) -> None:
-    """The prompt asks for the briefing header and watch conditions."""
-    assert rule in DEFAULT_FORMAT
+def test_system_prompt_contains_briefing_rule() -> None:
+    """The trading prompt asks for conditional briefing rules."""
     assert "If X, then Y" in trading_prompt()
 
 
 def test_system_prompt_drops_ungrounded_fact_rule() -> None:
     """The old rule that blanked audio-only output is gone from the prompt."""
     assert "Omit anything you cannot ground" not in SHARED_INSTRUCTIONS
+
+
+def test_format_layout_uses_selected_section_instructions_without_filler() -> None:
+    """Render selected layout instructions and skip empty optional filler."""
+    layout = Layout.model_validate(
+        {
+            "sections": [
+                {
+                    "id": "verdict",
+                    "type": "text",
+                    "title": "Verdict",
+                    "required": True,
+                    "max_chars": 50,
+                    "instructions": " State the verdict. ",
+                },
+                {
+                    "id": "tags",
+                    "type": "bullets",
+                    "title": "Tags",
+                    "plain": True,
+                    "max_items": 2,
+                },
+                {
+                    "id": "items",
+                    "type": "takeaways",
+                    "max_items": 2,
+                    "instructions": "Rank the items.",
+                },
+            ]
+        }
+    )
+
+    text = format_layout(layout)
+
+    assert "verdict (Verdict): text, required. State the verdict." in text
+    assert "tags (Tags): bullets, optional; omit when empty" in text
+    assert "items: takeaways, optional; omit when empty. Rank the items." in text
+    assert "None" not in text
+
+
+def test_format_layout_matches_default_layout_contract() -> None:
+    """The default layout supplies the briefing rules and section fields."""
+    text = format_layout(default_layout())
+
+    assert "bottom_line" in text
+    assert "watch" in text
+    assert "items" in text
+    assert "Exactly 3 takeaways" in text
+    assert "Up to 4 concrete developments" in text
+
+
+def test_cap_bullets_only_caps_bullets_inside_takeaways_sections() -> None:
+    """Cap takeaway item bullets while leaving standalone bullet lists intact."""
+    layout = Layout.model_validate(
+        {
+            "sections": [
+                {
+                    "id": "details",
+                    "type": "bullets",
+                    "title": "Details",
+                    "max_items": 4,
+                },
+                {
+                    "id": "items",
+                    "type": "takeaways",
+                    "min_items": 1,
+                    "max_items": 2,
+                },
+            ]
+        }
+    )
+    response = layout.response_model.model_validate_json(
+        json.dumps(
+            {
+                "details": [
+                    {"text": "One"},
+                    {"text": "Two"},
+                    {"text": "Three"},
+                ],
+                "items": [
+                    {
+                        "title": "First",
+                        "summary": "Summary",
+                        "bullets": [{"text": "A"}, {"text": "B"}],
+                    },
+                    {
+                        "title": "Second",
+                        "summary": "Summary",
+                        "bullets": [{"text": "C"}, {"text": "D"}],
+                    },
+                ],
+            }
+        )
+    )
+
+    capped = cap_bullets(response, 1, layout=layout).model_dump()
+
+    assert len(capped["details"]) == 3
+    assert [len(item["bullets"]) for item in capped["items"]] == [1, 1]

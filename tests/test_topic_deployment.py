@@ -123,7 +123,8 @@ def test_repository_channel_prompt_matches_ciovacco() -> None:
 
     resolved = load_channel_prompts(manifest)
 
-    assert resolved == {"UC_ywfvIR2JrnMuZt33y7QYQ": prompt}
+    assert set(resolved) == {"UC_ywfvIR2JrnMuZt33y7QYQ"}
+    assert resolved["UC_ywfvIR2JrnMuZt33y7QYQ"].prompt == prompt
 
 
 def test_example_passes_offline_legacy_comparison(monkeypatch, capsys) -> None:

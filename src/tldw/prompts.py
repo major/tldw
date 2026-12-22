@@ -13,10 +13,8 @@ class PromptsConfigError(ValueError):
     """A safe, operator-facing error in the channel prompt manifest."""
 
 
-def load_channel_prompts(path: Path | None) -> Mapping[str, str]:
+def load_channel_prompts(path: Path) -> Mapping[str, str]:
     """Return a startup snapshot keyed by YouTube channel ID."""
-    if path is None:
-        return MappingProxyType({})
     try:
         document = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
     except YamlMappingError as exc:

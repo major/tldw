@@ -4,6 +4,7 @@ from pathlib import Path
 
 import yaml
 
+from tldw.config import Settings
 from tldw.llm import SYSTEM_PROMPT
 from tldw.prompts import load_channel_prompts
 from tldw.topics import load_topics
@@ -77,15 +78,15 @@ def test_kubernetes_patch_is_opt_in() -> None:
     }
 
 
-def test_container_assets_are_not_activated() -> None:
-    """Copy optional assets to both stages without activating them."""
+def test_container_bundles_repository_prompts() -> None:
+    """Bundle prompts and optional topics without environment overrides."""
     # Arrange
     text = (ROOT / "Containerfile").read_text()
     # Act
     copies = [line for line in text.splitlines() if line.startswith("COPY")]
     # Assert
     assert sum("topics.example.yaml" in line for line in copies) == 2
-    assert sum("prompts.example.yaml" in line for line in copies) == 2
+    assert sum("prompts.yaml" in line for line in copies) == 2
     assert sum(line.endswith("/prompts") for line in copies) == 2
     for setting in ["TLDW_TOPICS_FILE", "TLDW_PROMPTS_FILE"]:
         assert not any(
@@ -93,9 +94,9 @@ def test_container_assets_are_not_activated() -> None:
         )
 
 
-def test_example_channel_prompt_matches_ciovacco() -> None:
+def test_repository_channel_prompt_matches_ciovacco() -> None:
     """Resolve the packaged manifest to the intended channel and prompt."""
-    manifest = ROOT / "prompts.example.yaml"
+    manifest = ROOT / Settings().prompts_file
     prompt = (ROOT / "prompts/ciovacco.md").read_text(encoding="utf-8")
 
     resolved = load_channel_prompts(manifest)

@@ -55,6 +55,9 @@ SYSTEM_PROMPT = (
     "did not give.\n"
     'Write directly. Never write "the speaker says", "the narrator", or "in this '
     'video".\n'
+)
+
+SHARED_INSTRUCTIONS = (
     "Skip filler, sponsor reads, channel plugs, and requests to like or subscribe.\n"
     "When the transcript marks moments as [m:ss] or [h:mm:ss] anchors at the "
     "start of each block, set timestamp_seconds to the moment the bullet refers "

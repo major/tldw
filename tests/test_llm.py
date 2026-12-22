@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from tldw.llm import SYSTEM_PROMPT
+from tldw.llm import SHARED_INSTRUCTIONS, SYSTEM_PROMPT
 from tldw.takeaways import (
     BULLET_MAX_CHARS,
     MAX_WATCH_ITEMS,
@@ -97,7 +97,8 @@ def test_takeaway_bullet_timestamp_seconds_defaults_to_none() -> None:
 
 def test_system_prompt_mentions_optional_timestamps() -> None:
     """The prompt tells the model it may omit timestamp_seconds."""
-    assert "timestamp_seconds" in SYSTEM_PROMPT
+    assert "timestamp_seconds" in SHARED_INSTRUCTIONS
+    assert "US English" in SHARED_INSTRUCTIONS
 
 
 @pytest.mark.parametrize(
@@ -105,15 +106,14 @@ def test_system_prompt_mentions_optional_timestamps() -> None:
     [
         "bottom_line",
         "watch",
-        "US English",
         "If X, then Y",
     ],
 )
 def test_system_prompt_contains_briefing_rule(rule: str) -> None:
-    """The prompt asks for the briefing header, watch conditions, and US English."""
+    """The prompt asks for the briefing header and watch conditions."""
     assert rule in SYSTEM_PROMPT
 
 
 def test_system_prompt_drops_ungrounded_fact_rule() -> None:
     """The old rule that blanked audio-only output is gone from the prompt."""
-    assert "Omit anything you cannot ground" not in SYSTEM_PROMPT
+    assert "Omit anything you cannot ground" not in SHARED_INSTRUCTIONS

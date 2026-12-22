@@ -515,6 +515,60 @@ def test_download_audio_classifies_403_as_forbidden(
     assert result.detail == "forbidden"
 
 
+@pytest.mark.parametrize(
+    ("stage", "format_fields"),
+    [
+        ("extract", "format_id=- ext=- protocol=- media_host=-"),
+        ("download", "format_id=251 ext=webm protocol=https media_host=media.example.invalid"),
+    ],
+)
+def test_download_audio_logs_sanitized_403(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stage: str,
+    format_fields: str,
+) -> None:
+    """The real yt-dlp download path reports its phase without leaking request details."""
+    import yt_dlp
+
+    # Arrange
+    media_url = (
+        "https://test-user:test-password@media.example.invalid:8443/private-path"
+        "?sig=private-token#private-fragment"
+    )
+    error = f"HTTP Error 403: {media_url} Cookie: private-cookie"
+    info = {
+        "id": _VIDEO_ID,
+        "title": "Fixture",
+        "formats": [dict(_audio_format("251", "en-US", 10, 50), url=media_url)],
+    }
+
+    def extract(ydl: yt_dlp.YoutubeDL, url: str, download: bool) -> dict[str, object]:
+        """Fail extraction or pass offline metadata into real format selection."""
+        if stage == "extract":
+            ydl.report_error(error)
+        return ydl.process_ie_result(info, download=download)
+
+    def fail_transfer(ydl: yt_dlp.YoutubeDL, *args: object) -> None:
+        """Fail before any bytes or progress events are produced."""
+        ydl.report_error(error)
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract)
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "dl", fail_transfer)
+
+    # Act
+    result = download_audio(_SHORT_URL, opts=build_audio_ydl_opts(tmp_path), dest_dir=tmp_path)
+
+    # Assert
+    assert result == DownloadResult(ProbeState.FORBIDDEN, None, "forbidden")
+    assert [
+        record.getMessage() for record in caplog.records if record.name == "tldw.audio"
+    ] == [f"yt-dlp HTTP 403: video={_VIDEO_ID} stage={stage} {format_fields}"]
+    for secret in ("test-user", "test-password", "8443", "private-", "Cookie:"):
+        assert secret not in caplog.text
+
+
 def test_download_audio_classifies_unknown_as_not_ready(tmp_path: Path) -> None:
     """An unseen download error is retryable and keeps the raw detail."""
     # Arrange

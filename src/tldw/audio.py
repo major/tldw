@@ -23,12 +23,12 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, urlparse
 
 # Lazy imports (PEP 810): ``yt_dlp`` is only used inside ``download_audio`` and
@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, urlparse
 # matters for tests that inject a fake ``YoutubeDL`` and for the case where
 # the worker is configured without a download backend.
 lazy import yt_dlp
+lazy from yt_dlp.postprocessor.common import PostProcessor
 lazy from yt_dlp.utils import YoutubeDLError
 
 __all__ = [
@@ -47,6 +48,8 @@ __all__ = [
     "CompressError",
     "compress_audio",
 ]
+
+logger = logging.getLogger(__name__)
 
 # The extensions yt-dlp can produce for an audio-only selection, in the order
 # the scan prefers them. The extractor's reported ``info["ext"]`` is not
@@ -63,6 +66,18 @@ _RE_UNAVAILABLE = re.compile(
     r"Sign in to confirm you're not a bot|terminated|removed"
 )
 _RE_PO_TOKEN = re.compile(r"PO Token was not provided|PO token was not provided")
+
+
+class _YtDlpLogger(logging.LoggerAdapter[logging.Logger]):
+    """Keep raw HTTP 403 messages out of logs without changing the error raised."""
+
+    def process(
+        self, msg: object, kwargs: MutableMapping[str, Any]
+    ) -> tuple[object, MutableMapping[str, Any]]:
+        """Replace 403 request details, which may include signed URLs."""
+        if isinstance(msg, str) and _RE_403.search(msg):
+            msg = "HTTP Error 403 (request details omitted)"
+        return msg, kwargs
 
 
 class YoutubeDLProtocol(Protocol):
@@ -158,7 +173,7 @@ def build_audio_ydl_opts(
         "noprogress": True,
         # Route diagnostics through the shared JSON handler instead of stderr.
         # yt-dlp sends routine progress to DEBUG, keeping quiet mode quiet.
-        "logger": logging.getLogger("yt_dlp"),
+        "logger": _YtDlpLogger(logging.getLogger("yt_dlp")),
         "nocolor": True,
         # We want a DownloadError raised so the worker can classify it.
         "ignoreerrors": False,
@@ -215,6 +230,30 @@ def _find_audio_file(dest_dir: Path, video_id: str) -> Path | None:
     return None
 
 
+def _log_field(value: object, *, limit: int = 64) -> str:
+    """Return a bounded log token, never raw text or a URL."""
+    if (
+        isinstance(value, str)
+        and len(value) <= limit
+        and re.fullmatch(r"[A-Za-z0-9_.+-]+", value)
+    ):
+        return value
+    return "-"
+
+
+def _media_hostname(value: object) -> str:
+    """Return only the selected HTTP media URL's hostname, if well formed."""
+    if not isinstance(value, str):
+        return "-"
+    try:
+        parsed = urlparse(value)
+        if parsed.scheme in ("http", "https"):
+            return _log_field(parsed.hostname, limit=253)
+    except ValueError:
+        pass  # Diagnostics must not prevent the download or change its result.
+    return "-"
+
+
 def download_audio(
     url: str,
     *,
@@ -233,20 +272,10 @@ def download_audio(
     but no file landed on disk, the result is NOT_READY so the worker retries.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    # ``yt_dlp`` and ``YoutubeDLError`` are declared as module-level lazy
-    # imports (PEP 810), so importing this module does not load them; the
-    # proxy resolves them transparently on first attribute access below.
-    factory: Callable[..., YoutubeDLProtocol]
-    if ydl_class is None:
-        # yt-dlp ships no type stubs, so its class is cast to the protocol we
-        # rely on rather than taught to the type checker attribute by attribute.
-        factory = cast(Callable[..., YoutubeDLProtocol], yt_dlp.YoutubeDL)
-    else:
-        factory = ydl_class
-
     ydl_opts = opts.copy()
     include_live = ydl_opts.pop("_tldw_include_live", False)
     rejected_live = False
+    media_fields: tuple[str, str, str, str] | None = None
 
     def exclude_live(info: dict[str, object], *, incomplete: object = False) -> str | None:
         """Reject metadata that identifies an upcoming or past live event."""
@@ -265,12 +294,45 @@ def download_audio(
         ydl_opts["match_filter"] = exclude_live
 
     try:
-        with factory(ydl_opts) as ydl:
+        if ydl_class is None:
+            class CaptureMediaInfoPP(PostProcessor):
+                """Observe the selected format without modifying it."""
+
+                def run(
+                    self, information: dict[str, object]
+                ) -> tuple[list[str], dict[str, object]]:
+                    """Capture safe fields before any download progress events."""
+                    nonlocal media_fields
+                    media_fields = (
+                        _log_field(information.get("format_id")),
+                        _log_field(information.get("ext")),
+                        _log_field(information.get("protocol")),
+                        _media_hostname(information.get("url")),
+                    )
+                    return [], information
+
+            backend = yt_dlp.YoutubeDL(ydl_opts)
+            backend.add_post_processor(CaptureMediaInfoPP(), when="before_dl")
+            downloader = cast(YoutubeDLProtocol, backend)
+        else:
+            downloader = ydl_class(ydl_opts)
+        with downloader as ydl:
             ydl.extract_info(url, download=True)
     except YoutubeDLError as exc:
         # YoutubeDLError is the common base of DownloadError and ExtractorError,
         # so both the download layer and the extractor layer are covered.
         state, detail = classify_error(str(exc))
+        if state is ProbeState.FORBIDDEN:
+            try:
+                video_id = _log_field(_audio_id_from_url(url))
+            except ValueError:
+                video_id = "-"
+            logger.warning(
+                "yt-dlp HTTP 403: video=%s stage=%s format_id=%s ext=%s protocol=%s media_host=%s",
+                video_id,
+                "extract" if media_fields is None else "download",
+                *(media_fields or ("-", "-", "-", "-")),
+            )
         return DownloadResult(state=state, path=None, detail=detail)
 
     if rejected_live:

@@ -121,6 +121,8 @@ YouTube session cookies expire, typically after a few weeks of inactivity. When 
 
 If a YouTube audio download fails with HTTP 403, tldw reschedules it for 30 minutes after each failure while the video is within `TLDW_GIVEUP_SECONDS` (48 hours from enqueue by default). This fixed delay is separate from poll backoff.
 
+Search worker logs for `yt-dlp HTTP 403:` to see whether the failure happened before the media download (`stage=extract`) or after yt-dlp selected a format and began the download stage (`stage=download`). When available, the log includes the format ID, extension, protocol, and selected media hostname, not the full media URL or request headers.
+
 ### LLM video takeaways
 
 The worker sends audio to OpenAI for transcription and requires `TLDW_OPENAI_API_KEY`. If OpenCode is configured, the worker sends the transcript to OpenCode and posts a briefing header plus three takeaway embeds. Each takeaway has a short title, a summary, and bullet points that may link back to supported timestamps in the video. Without OpenCode, Discord receives a plain digest with the first `TLDW_TRANSCRIPT_LINES` lines of the transcript.

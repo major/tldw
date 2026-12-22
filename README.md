@@ -154,9 +154,12 @@ Discord. Audio transcription still uses the OpenAI settings and requires
 
 The default [`prompts.yaml`](prompts.yaml) manifest is loaded automatically from
 the repository root, or `/opt/app-root/src/prompts.yaml` in the container image.
-It enables the [CiovaccoCapital prompt](prompts/ciovacco.md), which prioritizes
-Chris's market view, relative chart evidence, and conditions that would change
-his view. It does not override the default output layout. Set
+It maps channel `UC_ywfvIR2JrnMuZt33y7QYQ` to the
+[CiovaccoCapital prompt](prompts/ciovacco.md) and
+[Ciovacco layout](outputs/ciovacco.yaml). The prompt prioritizes Chris's market
+view, spoken evidence, and conditions that would change his view. The layout
+includes up to 15 distinct spoken instrument comparisons and optional evidence
+sections, using only what Chris says without inferring from chart images. Set
 `TLDW_PROMPTS_FILE` to use a different manifest path.
 
 Each `channels` entry maps a stable YouTube channel ID to either a prompt file
@@ -165,10 +168,10 @@ sets only the prompt. All paths must be relative to the manifest.
 
 ```yaml
 channels:
-  UC_ywfvIR2JrnMuZt33y7QYQ: prompts/ciovacco.md
-  UCvJZEG5x-DVYZKTz--pS39w:
-    prompt: prompts/example.md
-    output: outputs/example.yaml
+  UC_ywfvIR2JrnMuZt33y7QYQ:
+    prompt: prompts/ciovacco.md
+    output: outputs/ciovacco.yaml
+  UCvJZEG5x-DVYZKTz--pS39w: prompts/example.md
   UCabcdefghijklmnopqrstuv:
     output: outputs/compact.yaml
 ```

@@ -10,10 +10,12 @@ from pathlib import Path
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 from helpers import make_settings, make_takeaways, make_video_entry
 from tldw import alerts, worker
 from tldw.app import create_app
+from tldw.outputs import Layout
 from tldw.queue import TerminalState, open_store
 from tldw.topics import load_topics
 
@@ -255,13 +257,23 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     class Analyzer:
         """Record the prompt attached to each production analyzer."""
 
-        def __init__(self, _settings: object, *, system_prompt: str) -> None:
+        def __init__(
+            self,
+            _settings: object,
+            *,
+            system_prompt: str,
+            layout: Layout | None = None,
+        ) -> None:
             self.prompt = system_prompt
+            self.layout = layout
 
-        async def analyze(self, _text: str, *, video_id: str, title: str):
-            """Record the video and return a valid result."""
+        async def analyze(self, _text: str, *, video_id: str, title: str) -> BaseModel:
+            """Record the video and return a layout-valid result."""
             seen.append((video_id, self.prompt))
-            return make_takeaways()
+            assert self.layout is not None
+            return self.layout.response_model.model_validate(
+                make_takeaways().model_dump()
+            )
 
     sends = []
     iterations = 0
@@ -354,13 +366,23 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     class Analyzer:
         """Record the configured prompt for each saved route."""
 
-        def __init__(self, _settings: object, *, system_prompt: str) -> None:
+        def __init__(
+            self,
+            _settings: object,
+            *,
+            system_prompt: str,
+            layout: Layout | None = None,
+        ) -> None:
             self.prompt = system_prompt
+            self.layout = layout
 
-        async def analyze(self, _text: str, *, video_id: str, title: str):
-            """Return a valid result and record the chosen prompt."""
+        async def analyze(self, _text: str, *, video_id: str, title: str) -> BaseModel:
+            """Return a layout-valid result and record the chosen prompt."""
             analyzed.append((video_id, self.prompt))
-            return make_takeaways()
+            assert self.layout is not None
+            return self.layout.response_model.model_validate(
+                make_takeaways().model_dump()
+            )
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         """Capture each Discord request without a network connection."""

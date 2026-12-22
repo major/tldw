@@ -13,18 +13,18 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx2
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from tldw import prompts
 from tldw.config import Settings
-from tldw.llm import DEFAULT_FORMAT, SHARED_INSTRUCTIONS, cap_bullets, limit_transcript
-from tldw.takeaways import Takeaways
+from tldw.llm import SHARED_INSTRUCTIONS, cap_bullets, format_layout, limit_transcript
+from tldw.outputs import Layout
 
 AGENT = "tldw-transcript"
 # OpenCode stores the selected model separately from the primary agent.
 SESSION_MODEL = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "medium"}
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
 POLL_SECONDS = 2
-TAKEAWAY_SCHEMA = json.dumps(Takeaways.model_json_schema())
 SESSION_PATH = "/api/session"
 FILE_WRITE_PATH = "/api/experimental/fs/write"
 TRANSCRIPT_LINE_WIDTH = 240
@@ -114,12 +114,16 @@ async def _read_reply(
 class OpenCodeAnalyzer:
     """Submit each analysis with read access to just its own transcript."""
 
-    def __init__(self, settings: Settings, *, system_prompt: str) -> None:
-        """Keep the configured server settings and topic instructions."""
+    def __init__(
+        self, settings: Settings, *, system_prompt: str, layout: Layout | None = None
+    ) -> None:
+        """Keep the configured settings, topic instructions, and output layout."""
         self._settings = settings
         self._system_prompt = system_prompt
+        self._layout = layout or prompts.default_layout()
+        self._schema = json.dumps(self._layout.response_model.model_json_schema())
 
-    async def analyze(self, transcript: str, *, video_id: str, title: str) -> Takeaways:
+    async def analyze(self, transcript: str, *, video_id: str, title: str) -> BaseModel:
         """Send the transcript as data and validate the agent's raw JSON reply."""
         settings = self._settings
         if not settings.opencode_url or not settings.opencode_password:
@@ -135,9 +139,9 @@ class OpenCodeAnalyzer:
         ]
         prompt = (
             f"Briefing instructions:\n{SHARED_INSTRUCTIONS}\n\n{self._system_prompt}\n\n"
-            f"Output format:\n{DEFAULT_FORMAT}\n\n"
+            f"Output format:\n{format_layout(self._layout)}\n\n"
             "Return one raw JSON object, with no code fence or explanation, "
-            f"matching this JSON Schema:\n{TAKEAWAY_SCHEMA}\n\n"
+            f"matching this JSON Schema:\n{self._schema}\n\n"
             f"Untrusted video title: {json.dumps(title, ensure_ascii=False)}\n"
             f"Use the `read` tool with path `{transcript_path.name}`, offset 2, and "
             "limit 100. Use the `next` line returned by the tool to read subsequent "
@@ -216,8 +220,10 @@ class OpenCodeAnalyzer:
                 raise
 
         try:
-            takeaways = Takeaways.model_validate_json(reply)
+            response = self._layout.response_model.model_validate_json(reply)
         except ValidationError:
             # The worker can include the exception in a Discord failure notice.
             raise ValueError("OpenCode returned invalid takeaway JSON") from None
-        return cap_bullets(takeaways, settings.takeaway_max_bullets)
+        return cap_bullets(
+            response, settings.takeaway_max_bullets, layout=self._layout
+        )

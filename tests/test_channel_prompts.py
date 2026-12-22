@@ -1,18 +1,21 @@
 """Exercise channel prompts through startup, analysis, and offline preflight."""
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 
 import httpx2
 import pytest
+from pydantic import BaseModel
 
 from helpers import make_settings, make_takeaways, make_video_entry
 from tldw import prompts, worker
 from tldw.app import create_app
 from tldw.config import Settings
+from tldw.outputs import Layout
 from tldw.prompts import PromptsConfigError, load_channel_prompts, trading_prompt
 from tldw.queue import open_store
-from tldw.takeaways import Takeaways
 from tldw.validate_config import main
 
 CHANNEL = "UC_ywfvIR2JrnMuZt33y7QYQ"
@@ -23,11 +26,26 @@ OTHER = "UCvJZEG5x-DVYZKTz--pS39w"
 async def test_worker_applies_channel_prompt_to_matching_cached_video(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_topics: bool
 ) -> None:
-    """Use the queued channel and subject, with exact fallback for other channels."""
+    """Use the queued channel prompt and layout, with exact default fallback."""
     manifest = tmp_path / "prompts.yaml"
-    manifest.write_text(f"channels:\n  {CHANNEL}: chart.md\n")
     guidance = "Explain the relative chart evidence."
     (tmp_path / "chart.md").write_text(guidance)
+    (tmp_path / "verdict.yaml").write_text(
+        "sections:\n"
+        "  - id: verdict\n"
+        "    type: text\n"
+        "    title: Verdict\n"
+        "    header: true\n"
+        "    required: true\n"
+        "    max_chars: 100\n"
+        "    instructions: State the verdict in one sentence.\n"
+    )
+    manifest.write_text(
+        "channels:\n"
+        f"  {CHANNEL}:\n"
+        "    prompt: chart.md\n"
+        "    output: verdict.yaml\n"
+    )
     monkeypatch.setenv("TLDW_PROMPTS_FILE", str(manifest))
     destination = "https://example.test/discord"
     base = "Use the subject prompt for the saved topic." if use_topics else trading_prompt()
@@ -62,24 +80,43 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
             store.reschedule(video, transcript_path=str(transcript))
     finally:
         store.close()
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, Layout]] = {}
+    deliveries: list[tuple[str, Any]] = []
     delivered = asyncio.Event()
 
     class Analyzer:
-        """Capture the briefing instructions selected by the worker."""
+        """Capture the prompt and layout, and validate a response for each."""
 
-        def __init__(self, _settings: Settings, *, system_prompt: str) -> None:
-            """Keep the selected prompt for this analysis."""
+        def __init__(
+            self,
+            _settings: Settings,
+            *,
+            system_prompt: str,
+            layout: Layout | None = None,
+        ) -> None:
+            """Keep the selected prompt and layout for this analysis."""
             self.prompt = system_prompt
+            self.layout = layout
 
-        async def analyze(self, _text: str, *, video_id: str, title: str) -> Takeaways:
-            """Capture the prompt and return a valid result."""
-            seen[video_id] = self.prompt
-            return make_takeaways()
+        async def analyze(self, _text: str, *, video_id: str, title: str) -> BaseModel:
+            """Validate a layout-specific response and capture selection."""
+            assert self.layout is not None
+            if "verdict" in self.layout.response_model.model_fields:
+                payload: dict[str, object] = {
+                    "verdict": f"Custom verdict for {video_id}."
+                }
+            else:
+                payload = make_takeaways(
+                    bottom_line=f"Default bottom line for {video_id}."
+                ).model_dump()
+            response = self.layout.response_model.model_validate(payload)
+            seen[video_id] = (self.prompt, self.layout)
+            return response
 
-    def respond(_request: httpx2.Request) -> httpx2.Response:
-        """Complete both deliveries without contacting Discord."""
-        if len(seen) == 2:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        """Capture both deliveries without contacting Discord."""
+        deliveries.append((str(request.url), json.loads(request.content)))
+        if len(deliveries) == 2:
             delivered.set()
         return httpx2.Response(204)
 
@@ -90,9 +127,34 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(delivered.wait(), timeout=2)
 
-    assert seen["unmatched"] == base
-    assert seen["matched"].startswith(f"{base}\n\n")
-    assert guidance in seen["matched"]
+    assert seen["unmatched"][0] == base
+    assert seen["matched"][0].startswith(f"{base}\n\n")
+    assert guidance in seen["matched"][0]
+    assert [section.id for section in seen["matched"][1].sections] == ["verdict"]
+    assert [section.id for section in seen["unmatched"][1].sections] == [
+        "bottom_line",
+        "watch",
+        "items",
+    ]
+    assert len(deliveries) == 2
+    assert all(url.startswith(destination) for url, _ in deliveries)
+    bodies: dict[str, Any] = {
+        body["embeds"][0]["url"].rsplit("=", 1)[-1]: body
+        for _, body in deliveries
+    }
+    matched_embeds = bodies["matched"]["embeds"]
+    unmatched_embeds = bodies["unmatched"]["embeds"]
+    assert len(matched_embeds) == 1
+    assert len(unmatched_embeds) == 4
+    assert "Custom verdict for matched." in matched_embeds[0]["description"]
+    assert "Default bottom line for unmatched." in unmatched_embeds[0]["description"]
+    matched_body = json.dumps(matched_embeds)
+    unmatched_body = json.dumps(unmatched_embeds)
+    assert "Custom verdict for matched." not in unmatched_body
+    assert "Default bottom line for unmatched." not in matched_body
+    assert "State the verdict in one sentence." not in matched_body
+    assert "State the verdict in one sentence." not in unmatched_body
+    assert guidance not in matched_body
 
 
 def test_channel_manifest_resolves_prompt_and_layout_mappings(tmp_path: Path) -> None:

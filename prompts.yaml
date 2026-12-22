@@ -1,2 +1,4 @@
 channels:
-  UC_ywfvIR2JrnMuZt33y7QYQ: prompts/ciovacco.md
+  UC_ywfvIR2JrnMuZt33y7QYQ:
+    prompt: prompts/ciovacco.md
+    output: outputs/ciovacco.yaml

@@ -10,7 +10,7 @@ from helpers import make_settings, make_takeaways, make_video_entry
 from tldw import worker
 from tldw.app import create_app
 from tldw.config import Settings
-from tldw.llm import SYSTEM_PROMPT
+from tldw.prompts import trading_prompt
 from tldw.queue import open_store
 from tldw.takeaways import Takeaways
 from tldw.validate_config import main
@@ -30,7 +30,7 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
     (tmp_path / "chart.md").write_text(guidance)
     monkeypatch.setenv("TLDW_PROMPTS_FILE", str(manifest))
     destination = "https://example.test/discord"
-    base = "Use the subject prompt for the saved topic." if use_topics else SYSTEM_PROMPT
+    base = "Use the subject prompt for the saved topic." if use_topics else trading_prompt()
     topics_file = None
     if use_topics:
         monkeypatch.setenv("TEST_WEBHOOK", destination)

@@ -81,12 +81,12 @@ def main(argv: list[str] | None = None) -> None:
             sources = list(registry.channel_ids)
             topic_count = len(registry.topics)
             if args.compare_legacy:
-                from tldw.llm import SYSTEM_PROMPT
+                from tldw.prompts import trading_prompt
 
                 default = registry.topics["default"]
                 if (
                     set(resolve_channel_ids(settings)) != set(sources)
-                    or default.system_prompt != SYSTEM_PROMPT
+                    or default.system_prompt != trading_prompt()
                     or default._builtin != "trading"
                     or default.webhook_env != "TLDW_DISCORD_WEBHOOK_URL"
                     or any(t.enabled for key, t in registry.topics.items() if key != "default")

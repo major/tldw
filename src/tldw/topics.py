@@ -177,9 +177,9 @@ def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> Topi
     by_channel: dict[str, Topic] = {}
     for slug, item in config.topics.items():
         if item.prompt.builtin:
-            from tldw.llm import SYSTEM_PROMPT
+            from tldw.prompts import trading_prompt
 
-            prompt = SYSTEM_PROMPT
+            prompt = trading_prompt()
         else:
             filename = item.prompt.file or ""
             if not filename.strip() or Path(filename).is_absolute():

@@ -1,6 +1,7 @@
 """Load optional channel briefing guidance from local Markdown files."""
 
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 from types import MappingProxyType
 
@@ -13,8 +14,22 @@ class PromptsConfigError(ValueError):
     """A safe, operator-facing error in the channel prompt manifest."""
 
 
+@cache
+def trading_prompt() -> str:
+    """Load the built-in trading guidance once per process."""
+    path = Path("prompts/trading.md")
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise PromptsConfigError(f"{path}: cannot read prompt") from None
+    if not text:
+        raise PromptsConfigError(f"{path}: prompt is blank")
+    return text
+
+
 def load_channel_prompts(path: Path) -> Mapping[str, str]:
     """Return a startup snapshot keyed by YouTube channel ID."""
+    trading_prompt()
     try:
         document = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
     except YamlMappingError as exc:

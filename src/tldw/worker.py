@@ -56,7 +56,7 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.llm import SYSTEM_PROMPT
+from tldw.prompts import trading_prompt
 from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.takeaways import Takeaways
@@ -104,7 +104,7 @@ fakes via the same shape."""
 
 
 def _default_analyze_factory(
-    settings: Settings, *, system_prompt: str = SYSTEM_PROMPT
+    settings: Settings, *, system_prompt: str
 ) -> AnalyzeFn:
     """Build the production analyzer from settings. Returns a closure."""
     analyzer = OpenCodeAnalyzer(settings, system_prompt=system_prompt)
@@ -248,7 +248,7 @@ async def _run_loop(
                     )
                 record_analyze = analyze
                 if record_analyze is None and settings.opencode_url:
-                    prompt = topic.system_prompt if topic is not None else SYSTEM_PROMPT
+                    prompt = topic.system_prompt if topic is not None else trading_prompt()
                     channel_prompt = (
                         channel_prompts.get(record.channel_id) if channel_prompts else None
                     )

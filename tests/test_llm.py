@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from tldw.llm import SHARED_INSTRUCTIONS, SYSTEM_PROMPT
+from tldw.llm import DEFAULT_FORMAT, SHARED_INSTRUCTIONS
+from tldw.prompts import trading_prompt
 from tldw.takeaways import (
     BULLET_MAX_CHARS,
     MAX_WATCH_ITEMS,
@@ -106,12 +107,12 @@ def test_system_prompt_mentions_optional_timestamps() -> None:
     [
         "bottom_line",
         "watch",
-        "If X, then Y",
     ],
 )
 def test_system_prompt_contains_briefing_rule(rule: str) -> None:
     """The prompt asks for the briefing header and watch conditions."""
-    assert rule in SYSTEM_PROMPT
+    assert rule in DEFAULT_FORMAT
+    assert "If X, then Y" in trading_prompt()
 
 
 def test_system_prompt_drops_ungrounded_fact_rule() -> None:

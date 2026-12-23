@@ -543,10 +543,23 @@ async def test_process_record_audio_classifies_429_as_rate_limited_and_streaks(
     assert transcribe.call_count == 0
 
 
-async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("message", "reason", "delay"),
+    [
+        ("HTTP Error 403: Forbidden", "403", 1800),
+        ("Forbidden", "403", 1800),
+        ("Sign in to confirm you're not a bot", "bot confirmation", 3600),
+    ],
+)
+async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_streak(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    reason: str,
+    delay: int,
 ) -> None:
-    """Retry 30 minutes after the 403 failure, clear the 429 streak, and alert."""
+    """Retry after the access failure, clear the 429 streak, and alert."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -560,7 +573,7 @@ async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
     monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: failed_at))
     _enqueue(queue_store, now)
     queue_store.reschedule(_VIDEO_ID, rate_limit_streak=2)
-    state, detail = classify_error("HTTP Error 403: Forbidden")
+    state, detail = classify_error(message)
     download = FakeDownload([DownloadResult(state, None, detail)])
 
     # Act
@@ -578,7 +591,7 @@ async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
 
     # Assert
     assert queue_store.counts() == {"pending": 1}
-    retry_at = failed_at + 1800.0
+    retry_at = failed_at + delay
     assert queue_store.next_due(now=retry_at - 1.0) is None
     updated = _fetch(queue_store, retry_at)
     assert updated.next_attempt_at == retry_at
@@ -588,7 +601,23 @@ async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
     assert alert.video_id == _VIDEO_ID
     assert alert.stage == "download"
     assert alert.retrying is True
-    assert "403" in alert.reason
+    assert reason in alert.reason
+
+    monkeypatch.setattr(worker, "time", time)
+    await _run_audio(
+        queue_store,
+        settings,
+        now=retry_at,
+        download=FakeDownload(
+            [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
+        ),
+        compress=FakeCompress(creates=True),
+        transcribe=FakeTranscribe(transcripts=["hello world"]),
+        analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
+        sender=CountingSend(),
+        embeds_sender=CountingSendEmbeds(),
+    )
+    assert queue_store.counts() == {"pending": 0, "DONE": 1}
 
 
 @pytest.mark.parametrize("include_live", [False, True])

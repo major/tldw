@@ -93,9 +93,11 @@ Set `TLDW_DISCORD_ALERT_USER_ID` to opt in to operational failure alerts in the 
 
 ### Cookies for bot-checked egress IPs :cookie:
 
-If `yt-dlp` logs `ERROR: Did not get any data blocks` over and over on a single video, or the worker output shows `Sign in to confirm you're not a bot`, YouTube has most likely flagged your cluster's egress IP. Recent yt-dlp releases (we pin `>=2026.8.19,<2027`) and the audio-format chain in `build_audio_ydl_opts` make this less frequent, but they do not eliminate it.
+When YouTube asks you to `Sign in to confirm you're not a bot`, the worker keeps the video pending and retries one hour after the failure. HTTP 403 or `Forbidden` retries after 30 minutes. Both reset the video's consecutive HTTP 429 count. These retries are still subject to the overall retry window.
 
-The fix is to authenticate the request with cookies from a browser session that is already logged into YouTube. Export them in Netscape format with an extension such as "Get cookies.txt LOCALLY" (Firefox) or "cookies.txt" (Chrome), then save the file somewhere the worker can read, for example `/data/youtube-cookies.txt`, and point `TLDW_YTDLP_COOKIES_FILE` at it.
+A generic “video unavailable” message or missing format triggers normal retry backoff. Explicitly private or removed videos are terminal. The worker does not automatically retry older `GIVE_UP_UNAVAILABLE` records because some may be genuinely unavailable.
+
+If bot challenges persist or `yt-dlp` repeatedly logs `ERROR: Did not get any data blocks`, check that the worker can read a current cookies file from a browser session signed in to YouTube. Export cookies in Netscape format with an extension such as "Get cookies.txt LOCALLY" (Firefox) or "cookies.txt" (Chrome), then save the file somewhere the worker can read, for example `/data/youtube-cookies.txt`, and point `TLDW_YTDLP_COOKIES_FILE` at it.
 
 The shipped `compose.yml` already mounts the `tldw-data` volume at `/data`. Drop the cookies file at `/data/youtube-cookies.txt` and set `TLDW_YTDLP_COOKIES_FILE=/data/youtube-cookies.txt` in the environment, and the worker picks it up on the next start.
 

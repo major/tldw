@@ -56,14 +56,15 @@ logger = logging.getLogger(__name__)
 # reliable for the on-disk name, so the file is located by globbing instead.
 _AUDIO_EXTS = ("webm", "m4a", "mp4", "opus", "mkv")
 
-# Match known yt-dlp error fragments in priority order. Explicit HTTP 403 is
-# retryable, but "Forbidden" without the HTTP status still means unavailable.
-_RE_429 = re.compile(r"HTTP Error 429|Too Many Requests|RequestBlocked")
-_RE_403 = re.compile(r"HTTP Error 403\b")
-_RE_FORBIDDEN = re.compile(r"Forbidden")
+_RE_429 = re.compile(r"HTTP (?:Error )?429\b|Too Many Requests|RequestBlocked", re.I)
+_RE_403 = re.compile(r"HTTP (?:Error )?403\b|\bForbidden\b", re.I)
+_RE_AUTH = re.compile(r"Sign in to confirm you(?:['’]re| are) not a bot", re.I)
 _RE_UNAVAILABLE = re.compile(
-    r"This video is unavailable|Private video|"
-    r"Sign in to confirm you're not a bot|terminated|removed"
+    r"\bprivate video\b|\bvideo is private\b|"
+    r"\bvideo (?:has been |was |is )?(?:removed|deleted)\b|"
+    r"\b(?:uploader|owner) (?:has )?removed (?:this|the) video\b|"
+    r"\baccount\b.*\bhas been terminated\b",
+    re.I,
 )
 _RE_PO_TOKEN = re.compile(r"PO Token was not provided|PO token was not provided")
 
@@ -98,31 +99,30 @@ class YoutubeDLProtocol(Protocol):
 class ProbeState(StrEnum):
     """Outcome of one download, from the worker's point of view.
 
-    READY means the download succeeded. NOT_READY, RATE_LIMITED, and FORBIDDEN
-    are retryable. UNAVAILABLE is permanent, and SKIPPED_LIVE is a normal
-    terminal skip.
+    READY means the download succeeded. UNAVAILABLE is permanent, and
+    SKIPPED_LIVE is a normal terminal skip. Other outcomes are retryable.
     """
 
     READY = "READY"  # media file written
     NOT_READY = "NOT_READY"  # no media; either pending or never (worker decides)
     UNAVAILABLE = "UNAVAILABLE"  # permanent download failure
     RATE_LIMITED = "RATE_LIMITED"  # HTTP 429; transient
-    FORBIDDEN = "FORBIDDEN"  # explicit HTTP 403; retry after a fixed delay
+    FORBIDDEN = "FORBIDDEN"  # HTTP 403 or bare Forbidden
+    AUTH_REQUIRED = "AUTH_REQUIRED"  # YouTube bot confirmation challenge
     SKIPPED_LIVE = "SKIPPED_LIVE"  # excluded by content policy
 
 
 def classify_error(message: str) -> tuple[ProbeState, str]:
     """Map a yt-dlp error message to ``(ProbeState, short detail)``.
 
-    Priority is 429, explicit HTTP 403, unavailable (including bare Forbidden),
-    missing PO token, then an unknown fallback.
+    Only explicit privacy or removal messages are permanent.
     """
     if _RE_429.search(message):
         return ProbeState.RATE_LIMITED, "rate_limited"
+    if _RE_AUTH.search(message):
+        return ProbeState.AUTH_REQUIRED, "auth_required"
     if _RE_403.search(message):
         return ProbeState.FORBIDDEN, "forbidden"
-    if _RE_FORBIDDEN.search(message):
-        return ProbeState.UNAVAILABLE, "forbidden"
     if _RE_UNAVAILABLE.search(message):
         return ProbeState.UNAVAILABLE, "unavailable"
     if _RE_PO_TOKEN.search(message):

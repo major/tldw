@@ -78,8 +78,9 @@ DEFAULT_RECORD_PACING: float = 5.0
 # rather than drain the rate-limit budget. With backoff base 300s and cap
 # 3600s, seven waits total roughly 4 hours before the eighth 429 trips.
 DEFAULT_MAX_RATE_LIMIT_ATTEMPTS: int = 8
-# HTTP 403 retries use a fixed delay instead of poll backoff.
+# YouTube access errors use fixed delays instead of poll backoff.
 _FORBIDDEN_RETRY_SECONDS = 30 * 60
+_AUTH_RETRY_SECONDS = 60 * 60
 # 🧭 Total takeaway LLM calls per record, counting the first try. Transient
 # failures reschedule until this many calls have run; the last failure then
 # posts an error notice instead of retrying again.
@@ -513,8 +514,7 @@ async def _download_stage(
     Returns the raw file path, or None when the worker should stop this pass
     (a terminal state was set or the record was rescheduled). The attempt is
     counted before the blocking download, so a process killed mid-download
-    still records the attempt. Explicit HTTP 403 retries use a fixed 30-minute
-    delay and do not count toward the HTTP 429 streak.
+    still records the attempt. Access challenges reset the HTTP 429 streak.
     """
     store.mark_attempt(record.video_id, now=now)
     opts = build_audio_ydl_opts(
@@ -580,7 +580,7 @@ async def _download_stage(
         return path
 
     if result.state is ProbeState.RATE_LIMITED:
-        # Count 429s on the row. FORBIDDEN and NOT_READY reset the streak.
+        # Count consecutive 429s on the row.
         new_streak = record.rate_limit_streak + 1
         record_failure(
             settings,
@@ -611,21 +611,19 @@ async def _download_stage(
             )
         return None
 
-    if result.state is ProbeState.FORBIDDEN:
+    if result.state in (ProbeState.FORBIDDEN, ProbeState.AUTH_REQUIRED):
         # Start the retry delay at failure time, not when the download started.
         failed_at = time.time()
-        record_failure(
-            settings,
-            store,
-            record,
-            "download",
-            "Audio download failed with HTTP 403. Retrying in 30 minutes.",
-            True,
-            failed_at,
-        )
+        if result.state is ProbeState.AUTH_REQUIRED:
+            retry_seconds = _AUTH_RETRY_SECONDS
+            reason = "YouTube requested bot confirmation. Retrying in 1 hour."
+        else:
+            retry_seconds = _FORBIDDEN_RETRY_SECONDS
+            reason = "Audio download failed with HTTP 403. Retrying in 30 minutes."
+        record_failure(settings, store, record, "download", reason, True, failed_at)
         store.reschedule(
             record.video_id,
-            next_attempt_at=failed_at + _FORBIDDEN_RETRY_SECONDS,
+            next_attempt_at=failed_at + retry_seconds,
             rate_limit_streak=0,
         )
         return None

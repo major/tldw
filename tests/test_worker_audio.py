@@ -34,6 +34,7 @@ from tldw.audio import CompressError, DownloadResult, ProbeState, classify_error
 from tldw.config import Settings
 from tldw.llm import Takeaways
 from tldw.queue import QueueRecord, QueueStore
+from tldw.topics import Topic, TopicRegistry
 from tldw.transcribe import TranscribeError
 from tldw.worker import (
     DEFAULT_EMPTY_QUEUE_SLEEP,
@@ -503,44 +504,54 @@ async def test_process_record_audio_skips_download_and_compress_when_transcript_
 # ---------------------------------------------------------------------------
 
 
-async def test_process_record_audio_classifies_429_as_rate_limited_and_streaks(
+async def test_shared_429_drains_only_cached_work_across_topics(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:
-    """A RATE_LIMITED download bumps the streak and uses the 300s base."""
-    # Arrange
-    settings = make_settings(
-        tmp_path,
-        discord_webhook_url="https://discord.com/api/webhooks/x/y",
-        audio_dir=tmp_path / "audio",
-        openai_api_key="sk-test",
-    )
-    now = 1000.0
-    _enqueue(queue_store, now)
-    download = FakeDownload(
-        [DownloadResult(ProbeState.RATE_LIMITED, None, "429 from youtube")]
-    )
-    transcribe = FakeTranscribe()
+    settings = make_settings(tmp_path, openai_api_key="sk-test", audio_dir=tmp_path)
+    topics = {
+        key: Topic(key, True, (), "prompt", "HOOK", f"https://example.org/{key}")
+        for key in ("default", "second")
+    }
+    now = time.time() - 100
+    for index in range(50):
+        queue_store.enqueue(
+            make_video_entry(str(index)), now=now + index,
+            topic_id="second" if index % 2 else "default",
+        )
+    queue_store.reschedule("0", rate_limit_streak=7)
+    queue_store.reschedule("1", audio_path=str(tmp_path / "missing"))
+    audio = tmp_path / "cached.mp3"
+    audio.write_bytes(b"audio")
+    queue_store.reschedule("3", audio_path=str(audio))
+    transcript = tmp_path / "cached.txt"
+    transcript.write_text("cached transcript")
+    queue_store.reschedule("4", transcript_path=str(transcript))
+    queue_store.enqueue(make_video_entry("orphan"), now=now, topic_id="disabled")
+    queue_store.reschedule("orphan", transcript_path=str(transcript))
+    download = FakeDownload([DownloadResult(ProbeState.RATE_LIMITED, None, "429")])
+    delays: list[float] = []
+    sender = CountingSend()
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(asyncio.CancelledError):
+            await transcript_loop(
+                settings, queue_store, client, registry=TopicRegistry(topics, {}),
+                sleep=counting_sleep(delays, cancel_after=6),
+                download_audio=download, transcribe=FakeTranscribe(transcripts=["fresh"]),
+                send=sender,
+            )
 
-    # Act
-    await _run_audio(
-        queue_store,
-        settings,
-        now=now,
-        download=download,
-        compress=FakeCompress(),
-        transcribe=transcribe,
-        analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
-        sender=CountingSend(),
-        embeds_sender=CountingSendEmbeds(),
-    )
-
-    # Assert
-    assert queue_store.counts() == {"pending": 1}
-    updated = queue_store.next_due(now=now + 100_000)
-    assert updated is not None
-    assert abs((updated.next_attempt_at - now) - 300.0) <= 1.0
-    assert updated.rate_limit_streak == 1
-    assert transcribe.call_count == 0
+    assert download.call_count == 1
+    assert len(sender.contents) == 2
+    assert delays[-2:] == [DEFAULT_EMPTY_QUEUE_SLEEP] * 2
+    assert queue_store.counts() == {"pending": 49, "DONE": 2}
+    first = read_queue_row(settings.queue_file, "0")
+    assert first["attempts"] == 1
+    assert first["rate_limit_streak"] == 0
+    assert first["next_attempt_at"] == queue_store.read_circuit().blocked_until
+    stale = read_queue_row(settings.queue_file, "1")
+    assert stale["attempts"] == 0
+    assert stale["audio_path"] is None
+    assert read_queue_row(settings.queue_file, "orphan")["terminal_state"] is None
 
 
 @pytest.mark.parametrize(
@@ -618,6 +629,7 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
         embeds_sender=CountingSendEmbeds(),
     )
     assert queue_store.counts() == {"pending": 0, "DONE": 1}
+    assert queue_store.read_circuit().failure_count == 0
 
 
 @pytest.mark.parametrize("include_live", [False, True])

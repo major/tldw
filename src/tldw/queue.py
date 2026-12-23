@@ -52,8 +52,8 @@ logger = logging.getLogger(__name__)
 # The videos table is the whole queue. ``terminal_state`` is NULL while a video
 # is still pending and holds a TerminalState value once resolved. The partial
 # index covers only pending rows, which is exactly the set next_due scans, so
-# it stays small even as completed history grows. ``rate_limit_streak`` counts
-# consecutive 429 outcomes for the row; any other outcome resets it to 0.
+# it stays small even as completed history grows. ``rate_limit_streak`` is
+# retained for historical rows; new 429s are tracked by the shared circuit.
 # ``audio_path`` holds the path to the compressed audio file on disk once the
 # download + compress stages have finished; the worker skips both stages on a
 # later pass when this column is set.
@@ -346,7 +346,8 @@ class QueueStore:
             )
 
     def next_due(
-        self, now: float | None = None, *, topic_ids: Collection[str] | None = None
+        self, now: float | None = None, *, topic_ids: Collection[str] | None = None,
+        cached_only: bool = False,
     ) -> QueueRecord | None:
         """Return the oldest pending record due at or before ``now``, else None."""
         self._ensure_open()
@@ -359,10 +360,15 @@ class QueueStore:
             if topic_ids is None
             else (" AND topic_id IN (" + ",".join("?" for _ in topic_ids) + ")")
         )
+        cache_filter = (
+            " AND (audio_path IS NOT NULL OR transcript_path IS NOT NULL)"
+            if cached_only else ""
+        )
         row = self._conn.execute(
             "SELECT * FROM videos "
             "WHERE terminal_state IS NULL AND next_attempt_at <= ? "
             + topic_filter
+            + cache_filter
             + " ORDER BY next_attempt_at LIMIT 1",
             (now, *(topic_ids or ())),
         ).fetchone()

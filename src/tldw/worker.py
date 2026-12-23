@@ -53,6 +53,7 @@ from tldw.audio import compress_audio as audio_compress
 from tldw.audio import download_audio as audio_download
 from tldw.alerts import flush_failure_alert, record_failure
 from tldw.backoff import backoff_delay
+from tldw.circuit import Cooldowns, access_failure, blocked
 from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
@@ -74,13 +75,6 @@ DEFAULT_EMPTY_QUEUE_SLEEP: float = 60.0
 # Per-record pacing. The serial design is the main rate-limit defense; this is
 # the secondary pacing for a full backlog.
 DEFAULT_RECORD_PACING: float = 5.0
-# After this many consecutive RATE_LIMITED results for one record, give up
-# rather than drain the rate-limit budget. With backoff base 300s and cap
-# 3600s, seven waits total roughly 4 hours before the eighth 429 trips.
-DEFAULT_MAX_RATE_LIMIT_ATTEMPTS: int = 8
-# YouTube access errors use fixed delays instead of poll backoff.
-_FORBIDDEN_RETRY_SECONDS = 30 * 60
-_AUTH_RETRY_SECONDS = 60 * 60
 # 🧭 Total takeaway LLM calls per record, counting the first try. Transient
 # failures reschedule until this many calls have run; the last failure then
 # posts an error notice instead of retrying again.
@@ -234,7 +228,10 @@ async def _run_loop(
 
     while True:
         try:
-            record = store.next_due(topic_ids=drainable)
+            now = time.time()
+            record = store.next_due(
+                now, topic_ids=drainable, cached_only=blocked(store, now)
+            )
         except Exception:
             logger.exception("queue next_due raised")
             await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
@@ -364,8 +361,7 @@ async def _process_record_audio(
       2. If transcript_path is set, read it and skip to LLM/send.
       3. If audio_path is set, skip download+compress and go to transcribe.
       4. Otherwise: mark_attempt(now), download_audio (to_thread).
-         - RATE_LIMITED streak / give-up
-         - FORBIDDEN retry after 30 minutes and reset the rate-limit streak
+         - Shared access failures pause downloads; isolated 403s retry locally.
          - UNAVAILABLE give-up
          - NOT_READY backoff
          - READY: compress_audio (to_thread); on CompressError, reschedule
@@ -516,6 +512,9 @@ async def _download_stage(
     counted before the blocking download, so a process killed mid-download
     still records the attempt. Access challenges reset the HTTP 429 streak.
     """
+    # A stale audio pointer may have admitted this record as cached work.
+    if blocked(store, now):
+        return None
     store.mark_attempt(record.video_id, now=now)
     opts = build_audio_ydl_opts(
         settings.audio_dir,
@@ -566,6 +565,7 @@ async def _download_stage(
             )
             store.reschedule(record.video_id, next_attempt_at=now + delay)
             return None
+        store.reset_circuit(now=time.time())
         path = Path(result.path)
         try:
             size = path.stat().st_size
@@ -579,51 +579,25 @@ async def _download_stage(
         )
         return path
 
-    if result.state is ProbeState.RATE_LIMITED:
-        # Count consecutive 429s on the row.
-        new_streak = record.rate_limit_streak + 1
-        record_failure(
-            settings,
-            store,
-            record,
-            "download",
-            "Audio download was rate limited.",
-            new_streak < DEFAULT_MAX_RATE_LIMIT_ATTEMPTS,
-            now,
-        )
-        if new_streak >= DEFAULT_MAX_RATE_LIMIT_ATTEMPTS:
-            store.mark_terminal(
-                record.video_id,
-                TerminalState.GIVE_UP_RATE_LIMITED_DEAD,
-                detail=result.detail,
-            )
-        else:
-            delay = backoff_delay(
-                new_streak,
-                base=300.0,
-                cap=settings.poll_cap_seconds,
-                jitter=0.0,
-            )
-            store.reschedule(
-                record.video_id,
-                next_attempt_at=now + delay,
-                rate_limit_streak=new_streak,
-            )
-        return None
-
-    if result.state in (ProbeState.FORBIDDEN, ProbeState.AUTH_REQUIRED):
-        # Start the retry delay at failure time, not when the download started.
+    if result.state in (
+        ProbeState.RATE_LIMITED, ProbeState.AUTH_REQUIRED, ProbeState.FORBIDDEN
+    ):
         failed_at = time.time()
-        if result.state is ProbeState.AUTH_REQUIRED:
-            retry_seconds = _AUTH_RETRY_SECONDS
-            reason = "YouTube requested bot confirmation. Retrying in 1 hour."
-        else:
-            retry_seconds = _FORBIDDEN_RETRY_SECONDS
-            reason = "Audio download failed with HTTP 403. Retrying in 30 minutes."
+        cooldowns = Cooldowns()
+        deadline = access_failure(
+            store, result.state, record.video_id,
+            topic_id=record.topic_id if settings.discord_alert_user_id else None,
+            now=failed_at, cooldowns=cooldowns,
+        )
+        reason = {
+            ProbeState.AUTH_REQUIRED: "YouTube requested bot confirmation.",
+            ProbeState.RATE_LIMITED: "HTTP 429",
+            ProbeState.FORBIDDEN: "HTTP 403",
+        }[result.state]
         record_failure(settings, store, record, "download", reason, True, failed_at)
         store.reschedule(
             record.video_id,
-            next_attempt_at=failed_at + retry_seconds,
+            next_attempt_at=deadline or failed_at + cooldowns.forbidden,
             rate_limit_streak=0,
         )
         return None

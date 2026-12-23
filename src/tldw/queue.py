@@ -28,6 +28,7 @@ between durability and latency.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -42,6 +43,7 @@ __all__ = [
     "TerminalState",
     "QueueRecord",
     "QueueStore",
+    "YouTubeCircuit",
     "open_store",
 ]
 
@@ -78,6 +80,17 @@ CREATE TABLE IF NOT EXISTS videos (
 CREATE INDEX IF NOT EXISTS idx_due
     ON videos(next_attempt_at)
     WHERE terminal_state IS NULL;
+CREATE TABLE IF NOT EXISTS youtube_circuit (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    blocked_until REAL NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    last_failure_at REAL,
+    last_success_at REAL,
+    topic_id TEXT,
+    forbidden TEXT NOT NULL DEFAULT '{}'
+);
+INSERT OR IGNORE INTO youtube_circuit (id) VALUES (1);
 CREATE TABLE IF NOT EXISTS failure_alerts (
     video_id TEXT NOT NULL,
     stage TEXT NOT NULL,
@@ -156,6 +169,17 @@ class FailureAlert:
     current_terminal_state: str | None
     current_detail: str | None
     topic_id: str = "default"
+
+
+@dataclass(frozen=True, slots=True)
+class YouTubeCircuit:
+    blocked_until: float
+    failure_count: int
+    reason: str | None
+    last_failure_at: float | None
+    last_success_at: float | None
+    topic_id: str | None
+    forbidden: dict[str, float]
 
 
 class QueueStore:
@@ -280,6 +304,46 @@ class QueueStore:
         )
         self._conn.commit()
         return cursor.rowcount > 0
+
+    def read_circuit(self) -> YouTubeCircuit:
+        self._ensure_open()
+        row = self._conn.execute("SELECT * FROM youtube_circuit").fetchone()
+        return YouTubeCircuit(
+            row["blocked_until"], row["failure_count"], row["reason"],
+            row["last_failure_at"], row["last_success_at"], row["topic_id"],
+            json.loads(row["forbidden"]),
+        )
+
+    def save_forbidden(self, observations: dict[str, float]) -> None:
+        self._ensure_open()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE youtube_circuit SET forbidden = ?", (json.dumps(observations),)
+            )
+
+    def open_circuit(
+        self, *, blocked_until: float, failure_count: int, reason: str,
+        now: float, topic_id: str | None,
+    ) -> None:
+        """Preserve the original alert route through failed recovery probes."""
+        previous = self.read_circuit()
+        if previous.failure_count:
+            topic_id = previous.topic_id
+        with self._conn:
+            self._conn.execute(
+                "UPDATE youtube_circuit SET blocked_until = ?, failure_count = ?, "
+                "reason = ?, last_failure_at = ?, topic_id = ?, forbidden = '{}'",
+                (blocked_until, failure_count, reason, now, topic_id),
+            )
+
+    def reset_circuit(self, *, now: float) -> None:
+        """Record successful downloads without discarding recent isolated 403s."""
+        self._ensure_open()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE youtube_circuit SET blocked_until = 0, failure_count = 0, "
+                "reason = NULL, topic_id = NULL, last_success_at = ?", (now,)
+            )
 
     def next_due(
         self, now: float | None = None, *, topic_ids: Collection[str] | None = None

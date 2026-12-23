@@ -17,6 +17,7 @@ from tldw.opencode import (
     _transcript_file,
 )
 from tldw.outputs import Layout
+from tldw.prompts import default_layout
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
@@ -396,6 +397,28 @@ async def test_opencode_wraps_string_bullets_without_losing_timestamps(monkeypat
     first, second = result.model_dump()["items"]
     assert first["bullets"] == [{"text": "Price rose", "timestamp_seconds": None}]
     assert second["bullets"] == [{"text": "Volume fell", "timestamp_seconds": 42}]
+
+
+async def test_opencode_shortens_small_overflows_at_word_boundaries(monkeypatch):
+    """A 155-character watch item and a long nested bullet still yield a summary."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = ["Risk " * 29 + "increases.", "x" * 150]
+    reply["items"][0]["bullets"] = ["Risk " * 39 + "increases."]
+
+    result, _ = await _analyze_with_layout(monkeypatch, default_layout(), reply)
+
+    parsed = result.model_dump()
+    assert parsed["watch"] == ["Risk " * 28 + "Risk…", "x" * 150]
+    assert parsed["items"][0]["bullets"][0]["text"] == "Risk " * 38 + "Risk…"
+
+
+@pytest.mark.parametrize("text", ["x" * 151, "Risk " * 34, "Small " + "x" * 150])
+async def test_opencode_rejects_excessive_or_unbreakable_overflow(monkeypatch, text):
+    """Avoid discarding a large part of a sentence to fit a field."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = [text]
+    with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        await _analyze_with_layout(monkeypatch, default_layout(), reply)
 
 
 async def test_opencode_rejects_invalid_custom_layout_reply(

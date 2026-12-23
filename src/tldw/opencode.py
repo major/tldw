@@ -113,7 +113,7 @@ async def _read_reply(
 
 
 def _validate_reply(reply: str, layout: Layout) -> BaseModel:
-    """Normalize string bullets only inside the selected takeaway sections."""
+    """Normalize takeaway bullets and repair minor text overflows before delivery."""
     data = _REPLY.validate_json(reply)
     for section in layout.sections:
         items = data.get(section.id)
@@ -125,6 +125,24 @@ def _validate_reply(reply: str, layout: Layout) -> BaseModel:
                     {"text": bullet} if isinstance(bullet, str) else bullet
                     for bullet in item["bullets"]
                 ]
+    try:
+        return layout.response_model.model_validate(data)
+    except ValidationError as exc:
+        # Use the selected schema's limits. Only repair a reply if every error
+        # is a slight overflow with a word boundary within 10% of the limit.
+        for error in exc.errors():
+            if error["type"] != "string_too_long":
+                raise
+            limit = error.get("ctx", {})["max_length"]
+            text = error["input"]
+            prefix = text[:limit].rpartition(" ")[0].rstrip()
+            if len(text) > limit + limit // 10 or len(prefix) < limit - limit // 10:
+                raise
+            *path, field = error["loc"]
+            parent: Any = data
+            for key in path:
+                parent = parent[key]
+            parent[field] = prefix + "…"
     return layout.response_model.model_validate(data)
 
 

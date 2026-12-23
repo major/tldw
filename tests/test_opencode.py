@@ -422,6 +422,21 @@ async def test_opencode_rejects_excessive_or_unbreakable_overflow(monkeypatch, t
         await _analyze_with_layout(monkeypatch, default_layout(), reply)
 
 
+async def test_opencode_logs_validation_metadata_without_reply_content(monkeypatch, caplog):
+    """Identify bad fields without exposing generated keys or values."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = ["private" * 25]
+    reply["items"][0]["bullets"] = [{"text": 42, "secret_key": "private"}]
+    with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        await _analyze_with_layout(monkeypatch, default_layout(), reply)
+
+    assert "video=custom_video" in caplog.text
+    assert "watch.0 string_too_long length=175 limit=150" in caplog.text
+    assert "items.0.bullets.0.text string_type" in caplog.text
+    assert "private" not in caplog.text
+    assert "secret_key" not in caplog.text
+
+
 async def test_opencode_rejects_invalid_custom_layout_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -256,7 +256,23 @@ class OpenCodeAnalyzer:
 
         try:
             response = _validate_reply(reply, self._layout)
-        except ValidationError:
+        except ValidationError as exc:
+            details = []
+            for error in exc.errors(include_url=False)[:5]:
+                location = error["loc"]
+                if error["type"] == "extra_forbidden":
+                    # The last segment is an untrusted key from the reply.
+                    location = location[:-1]
+                path = ".".join(map(str, location)) or "<root>"
+                detail = f"{path} {error['type']}"
+                if error["type"] == "string_too_long":
+                    limit = error.get("ctx", {})["max_length"]
+                    detail += f" length={len(error['input'])} limit={limit}"
+                details.append(detail)
+            logger.warning(
+                "Invalid OpenCode reply: video=%s errors=%d: %s",
+                video_id, exc.error_count(), "; ".join(details),
+            )
             # The worker can include the exception in a Discord failure notice.
             raise ValueError("OpenCode returned invalid takeaway JSON") from None
         return cap_bullets(

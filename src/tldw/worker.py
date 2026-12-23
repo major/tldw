@@ -902,16 +902,16 @@ async def _llm_and_send_stage(
         store.mark_terminal(record.video_id, TerminalState.DONE, detail=detail)
 
     async def _send_llm_error(line: str) -> None:
-        """Persist or send the only failure notice before marking the video done."""
+        """Finalize the video with one queued alert or a plain notice."""
+        alert = None
         if settings.discord_alert_user_id:
-            # This alert replaces the plain notice, so persistence must succeed.
-            store.enqueue_failure_alert(
-                record.video_id, "analysis", "Summary generation failed.", False
-            )
+            alert = ("analysis", "Summary generation failed.")
         else:
             message = format_message(record.title, record.channel_name, record.url, [line])
             await send(client, settings.discord_webhook_url, message)
-        store.mark_terminal(record.video_id, TerminalState.DONE, detail="llm_error")
+        store.mark_terminal(
+            record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert
+        )
 
     try:
         if not text.strip():

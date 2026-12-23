@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -335,6 +336,37 @@ async def test_transient_llm_failure_reschedules_without_posting(
     assert row["next_attempt_at"] > now
     assert row["llm_attempts"] == prior_attempts + 1
     assert _alert_count(tmp_path / "queue.sqlite3", _VIDEO_ID) == 0
+
+
+@pytest.mark.parametrize("failure", [
+    "UPDATE OF terminal_state ON videos",
+    "INSERT ON failure_alerts WHEN NEW.stage = 'analysis'",
+])
+async def test_analysis_alert_and_terminal_state_roll_back_together(
+    queue_store: QueueStore, tmp_path: Path, failure: str
+) -> None:
+    """An interrupted final write leaves neither a stale alert nor a lost job."""
+    settings = make_settings(tmp_path, discord_alert_user_id=_ALERT_USER)
+    now = 1000.0
+    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
+    db = tmp_path / "queue.sqlite3"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            f"CREATE TRIGGER interrupt BEFORE {failure} "
+            "BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+        )
+    await _run(
+        queue_store, tmp_path, settings=settings, now=now,
+        analyze=FakeAnalyze(raises=ValueError("permanent failure")),
+        sender=CountingSend(), embeds_sender=CountingSendEmbeds(),
+    )
+    row = read_queue_row(db, _VIDEO_ID)
+    assert row["terminal_state"] is None
+    assert row["next_attempt_at"] > now
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM failure_alerts WHERE stage = 'analysis'"
+        ).fetchone() is None
 
 
 async def test_llm_attempts_at_cap_skips_analysis_and_posts_notice(

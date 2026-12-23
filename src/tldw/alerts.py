@@ -11,7 +11,7 @@ import httpx2
 
 from tldw import discord
 from tldw.config import Settings
-from tldw.queue import QueueRecord, QueueStore
+from tldw.queue import CircuitAlert, FailureAlert, QueueRecord, QueueStore
 from tldw.topics import TopicRegistry
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,47 @@ def record_failure(
             stage,
             type(exc).__name__,
         )
+
+
+def _utc_time(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _alert_content(alert: CircuitAlert | FailureAlert) -> str:
+    if isinstance(alert, CircuitAlert):
+        if alert.blocked_until:
+            status = "YouTube downloads paused."
+            probe = _utc_time(alert.blocked_until)
+        else:
+            status = "YouTube downloads resumed."
+            probe = "Not needed."
+        return (
+            f"{status}\nReason: {alert.reason[:300]}\n"
+            f"Next probe: {probe}\nPending videos: {alert.pending}"
+        )
+
+    if alert.current_terminal_state == "DONE":
+        if alert.current_detail == "llm_fallback":
+            # Older rows from before the error-notice change.
+            disposition = "Delivered using a plain transcript fallback."
+        elif alert.current_detail == "llm_error":
+            disposition = "Posted an error notice; no summary was generated."
+        else:
+            disposition = "Video summary delivered successfully."
+    elif alert.current_terminal_state == "SKIPPED_LIVE":
+        disposition = "Skipped because live events are excluded; no automatic retry."
+    elif alert.current_terminal_state and alert.current_terminal_state.startswith(
+        "GIVE_UP"
+    ):
+        disposition = "Stopped; no automatic retry."
+    else:
+        disposition = "Video remains queued for processing."
+    return (
+        f"Video: {alert.title[:300]}\nChannel: {alert.channel_name[:200]}\n"
+        f"URL: {alert.url[:700]}\nStage: {alert.stage[:100]}\n"
+        f"Failure time: {_utc_time(alert.created_at)}\nReason: {alert.reason[:300]}\n"
+        f"Current status: {disposition}"
+    )
 
 
 async def flush_failure_alert(
@@ -70,44 +111,24 @@ async def flush_failure_alert(
     ]
     alert = None
     try:
-        alert = store.next_failure_alert(topic_ids=eligible)
+        alert = store.next_circuit_alert(topic_ids=eligible) or store.next_failure_alert(
+            topic_ids=eligible
+        )
         if alert is None:
             return True
-        if alert.current_terminal_state == "DONE":
-            if alert.current_detail == "llm_fallback":
-                # Older rows from before the error-notice change.
-                disposition = "Delivered using a plain transcript fallback."
-            elif alert.current_detail == "llm_error":
-                disposition = "Posted an error notice; no summary was generated."
-            else:
-                disposition = "Video summary delivered successfully."
-        elif alert.current_terminal_state == "SKIPPED_LIVE":
-            disposition = "Skipped because live events are excluded; no automatic retry."
-        elif alert.current_terminal_state and alert.current_terminal_state.startswith(
-            "GIVE_UP"
-        ):
-            disposition = "Stopped; no automatic retry."
-        else:
-            disposition = "Video remains queued for processing."
-        failure_time = datetime.fromtimestamp(alert.created_at, UTC).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
-        )
-        content = (
-            f"Video: {alert.title[:300]}\nChannel: {alert.channel_name[:200]}\n"
-            f"URL: {alert.url[:700]}\nStage: {alert.stage[:100]}\n"
-            f"Failure time: {failure_time}\nReason: {alert.reason[:300]}\n"
-            f"Current status: {disposition}"
-        )
         await asyncio.wait_for(
             discord.send_alert(
                 client,
                 routes[alert.topic_id],
-                content,
+                _alert_content(alert),
                 user_id=settings.discord_alert_user_id,
             ),
             timeout=10,
         )
-        store.mark_failure_alert_sent(alert.video_id, alert.stage, now=now)
+        if isinstance(alert, CircuitAlert):
+            store.mark_circuit_alert_sent(alert.id)
+        else:
+            store.mark_failure_alert_sent(alert.video_id, alert.stage, now=now)
         return True
     except Exception as exc:
         logger.warning("could not deliver failure alert: %s", type(exc).__name__)

@@ -608,11 +608,16 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
     assert updated.next_attempt_at == retry_at
     assert updated.rate_limit_streak == 0
     alert = queue_store.next_failure_alert()
-    assert alert is not None
-    assert alert.video_id == _VIDEO_ID
-    assert alert.stage == "download"
-    assert alert.retrying is True
-    assert reason in alert.reason
+    if state is ProbeState.AUTH_REQUIRED:
+        assert alert is None
+        pause = queue_store.next_circuit_alert(topic_ids=["default"])
+        assert pause is not None and reason in pause.reason
+    else:
+        assert alert is not None
+        assert alert.video_id == _VIDEO_ID
+        assert alert.stage == "download"
+        assert alert.retrying is True
+        assert reason in alert.reason
 
     monkeypatch.setattr(worker, "time", time)
     await _run_audio(

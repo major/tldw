@@ -14,6 +14,7 @@ from tldw import alerts, worker
 from tldw.audio import DownloadResult, ProbeState
 from tldw.config import Settings
 from tldw.queue import QueueStore, TerminalState
+from tldw.topics import Topic, TopicRegistry
 from tldw.transcribe import TranscribeError
 from test_worker_audio import (
     FakeAnalyze,
@@ -103,6 +104,112 @@ async def test_delayed_alert_reports_current_outcome(
     assert "Automatic retry scheduled" not in content
     assert "Requires attention" not in content
     assert len(content) <= 2000
+
+
+async def test_circuit_alerts_survive_restart_and_precede_video_failures(
+    tmp_path: Path,
+) -> None:
+    """Each transition is delivered once, ahead of older per-video failures."""
+    settings = make_settings(
+        tmp_path,
+        discord_alert_user_id=USER,
+        discord_webhook_url="https://discord.test/hook",
+    )
+    path = tmp_path / "queue.db"
+    store = QueueStore(path)
+    store.enqueue(make_video_entry("video1"), now=1)
+    store.enqueue_failure_alert("video1", "analysis", "Failed.", True, now=2)
+    store.open_circuit(
+        blocked_until=1000, failure_count=1, reason="HTTP 429", now=100,
+        topic_id="default",
+    )
+    store.close()
+
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+    async with httpx2.AsyncClient(transport=transport) as client:
+        store = QueueStore(path)
+        assert await alerts.flush_failure_alert(settings, store, client)
+        store.close()
+        store = QueueStore(path)
+        store.open_circuit(
+            blocked_until=2800, failure_count=2, reason="HTTP 429", now=1000,
+            topic_id="default",
+        )
+        store.reset_circuit(now=2800)
+        store.reset_circuit(now=2900)
+        store.close()
+        store = QueueStore(path)
+        assert await alerts.flush_failure_alert(settings, store, client)
+        assert await alerts.flush_failure_alert(settings, store, client)
+        store.close()
+        store = QueueStore(path)
+        assert await alerts.flush_failure_alert(settings, store, client)
+        store.close()
+
+    pause, resume, failure = [json.loads(req.content)["content"] for req in requests]
+    assert "YouTube downloads paused" in pause
+    assert "Reason: HTTP 429" in pause
+    assert "Next probe: 1970-01-01 00:16:40 UTC" in pause
+    assert "YouTube downloads resumed" in resume
+    assert "Next probe: Not needed" in resume
+    for content in (pause, resume):
+        assert content.startswith(f"<@{USER}>")
+        assert "Pending videos: 1" in content
+    assert "Stage: analysis" in failure
+
+
+async def test_circuit_alert_failure_isolated_to_original_topic(
+    tmp_path: Path, queue_store: QueueStore
+) -> None:
+    """A broken webhook delays only its own alerts, not circuit recovery."""
+    settings = make_settings(tmp_path, discord_alert_user_id=USER)
+    registry = TopicRegistry(
+        topics={
+            key: Topic(key, True, (), "prompt", "HOOK", f"https://discord.test/{key}")
+            for key in ("default", "second")
+        },
+        by_channel={},
+    )
+    queue_store.enqueue(make_video_entry("video1"), now=1)
+    queue_store.enqueue_failure_alert("video1", "analysis", "Failed.", True, now=2)
+    queue_store.open_circuit(
+        blocked_until=1000, failure_count=1, reason="HTTP 429", now=100,
+        topic_id="second",
+    )
+    paused = queue_store.read_circuit()
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(
+        requests, [httpx2.Response(500)], default_status=204
+    )
+    cooldowns: dict[str, float] = {}
+    async with httpx2.AsyncClient(transport=transport) as client:
+        assert not await alerts.flush_failure_alert(
+            settings, queue_store, client, registry=registry, cooldowns=cooldowns
+        )
+        assert queue_store.read_circuit() == paused
+        assert await alerts.flush_failure_alert(
+            settings, queue_store, client, registry=registry, cooldowns=cooldowns
+        )
+        cooldowns.clear()
+        assert await alerts.flush_failure_alert(
+            settings, queue_store, client, registry=registry
+        )
+        queue_store.open_circuit(
+            blocked_until=2800, failure_count=2, reason="HTTP 429", now=1000,
+            topic_id="default",
+        )
+        queue_store.reset_circuit(now=2800)
+        assert await alerts.flush_failure_alert(
+            settings, queue_store, client, registry=registry
+        )
+
+    assert [req.url.path for req in requests] == [
+        "/second", "/default", "/second", "/second"
+    ]
+    assert requests[0].content == requests[2].content
+    assert "downloads paused" in json.loads(requests[2].content)["content"]
+    assert "downloads resumed" in json.loads(requests[3].content)["content"]
 
 
 async def test_cancelled_alert_delivery_remains_pending(

@@ -589,15 +589,15 @@ async def _download_stage(
             topic_id=record.topic_id if settings.discord_alert_user_id else None,
             now=failed_at, cooldowns=cooldowns,
         )
-        reason = {
-            ProbeState.AUTH_REQUIRED: "YouTube requested bot confirmation.",
-            ProbeState.RATE_LIMITED: "HTTP 429",
-            ProbeState.FORBIDDEN: "HTTP 403",
-        }[result.state]
-        record_failure(settings, store, record, "download", reason, True, failed_at)
+        if deadline is None:
+            record_failure(
+                settings, store, record, "download",
+                "Audio download failed with HTTP 403.", True, failed_at,
+            )
+            deadline = failed_at + cooldowns.forbidden
         store.reschedule(
             record.video_id,
-            next_attempt_at=deadline or failed_at + cooldowns.forbidden,
+            next_attempt_at=deadline,
             rate_limit_streak=0,
         )
         return None

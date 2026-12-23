@@ -44,6 +44,7 @@ __all__ = [
     "QueueRecord",
     "QueueStore",
     "YouTubeCircuit",
+    "CircuitAlert",
     "open_store",
 ]
 
@@ -91,6 +92,13 @@ CREATE TABLE IF NOT EXISTS youtube_circuit (
     forbidden TEXT NOT NULL DEFAULT '{}'
 );
 INSERT OR IGNORE INTO youtube_circuit (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS youtube_alerts (
+    id INTEGER PRIMARY KEY,
+    topic_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    blocked_until REAL NOT NULL,
+    pending INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS failure_alerts (
     video_id TEXT NOT NULL,
     stage TEXT NOT NULL,
@@ -169,6 +177,15 @@ class FailureAlert:
     current_terminal_state: str | None
     current_detail: str | None
     topic_id: str = "default"
+
+
+@dataclass(frozen=True, slots=True)
+class CircuitAlert:
+    id: int
+    topic_id: str
+    reason: str
+    blocked_until: float
+    pending: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,15 +352,45 @@ class QueueStore:
                 "reason = ?, last_failure_at = ?, topic_id = ?, forbidden = '{}'",
                 (blocked_until, failure_count, reason, now, topic_id),
             )
+            if not previous.failure_count and topic_id is not None:
+                self._queue_circuit_alert(blocked_until)
 
     def reset_circuit(self, *, now: float) -> None:
         """Record successful downloads without discarding recent isolated 403s."""
         self._ensure_open()
         with self._conn:
+            self._queue_circuit_alert(0)
             self._conn.execute(
                 "UPDATE youtube_circuit SET blocked_until = 0, failure_count = 0, "
                 "reason = NULL, topic_id = NULL, last_success_at = ?", (now,)
             )
+
+    def _queue_circuit_alert(self, deadline: float) -> None:
+        """Snapshot the transition in the same transaction as the circuit change."""
+        self._conn.execute(
+            "INSERT INTO youtube_alerts (topic_id, reason, blocked_until, pending) "
+            "SELECT topic_id, reason, ?, "
+            "(SELECT COUNT(*) FROM videos WHERE terminal_state IS NULL) "
+            "FROM youtube_circuit WHERE topic_id IS NOT NULL",
+            (deadline,),
+        )
+
+    def next_circuit_alert(self, *, topic_ids: Collection[str]) -> CircuitAlert | None:
+        self._ensure_open()
+        if not topic_ids:
+            return None
+        placeholders = ",".join("?" for _ in topic_ids)
+        row = self._conn.execute(
+            f"SELECT * FROM youtube_alerts WHERE topic_id IN ({placeholders}) "
+            "ORDER BY id LIMIT 1",
+            tuple(topic_ids),
+        ).fetchone()
+        return CircuitAlert(**row) if row is not None else None
+
+    def mark_circuit_alert_sent(self, alert_id: int) -> None:
+        self._ensure_open()
+        with self._conn:
+            self._conn.execute("DELETE FROM youtube_alerts WHERE id = ?", (alert_id,))
 
     def next_due(
         self, now: float | None = None, *, topic_ids: Collection[str] | None = None,

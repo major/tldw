@@ -381,6 +381,23 @@ async def test_opencode_custom_layout_prompt_validation_and_cap(
     assert [len(item["bullets"]) for item in dumped["items"]] == [1, 1]
 
 
+async def test_opencode_wraps_string_bullets_without_losing_timestamps(monkeypatch):
+    """Recover plain takeaway bullets before applying the per-item cap."""
+    result, _ = await _analyze_with_layout(monkeypatch, _custom_layout(), {
+        "verdict": "Wait.",
+        "items": [
+            {"title": "First", "summary": "One", "bullets": ["Price rose", "Extra"]},
+            {"title": "Second", "summary": "Two", "bullets": [
+                {"text": "Volume fell", "timestamp_seconds": 42}, "Extra",
+            ]},
+        ],
+    })
+
+    first, second = result.model_dump()["items"]
+    assert first["bullets"] == [{"text": "Price rose", "timestamp_seconds": None}]
+    assert second["bullets"] == [{"text": "Volume fell", "timestamp_seconds": 42}]
+
+
 async def test_opencode_rejects_invalid_custom_layout_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

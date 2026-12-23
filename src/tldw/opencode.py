@@ -13,12 +13,12 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx2
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from tldw import prompts
 from tldw.config import Settings
 from tldw.llm import SHARED_INSTRUCTIONS, cap_bullets, format_layout, limit_transcript
-from tldw.outputs import Layout
+from tldw.outputs import Layout, TakeawaysSection
 
 AGENT = "tldw-transcript"
 # OpenCode stores the selected model separately from the primary agent.
@@ -28,6 +28,7 @@ POLL_SECONDS = 2
 SESSION_PATH = "/api/session"
 FILE_WRITE_PATH = "/api/experimental/fs/write"
 TRANSCRIPT_LINE_WIDTH = 240
+_REPLY = TypeAdapter(dict[str, Any])
 logger = logging.getLogger(__name__)
 
 
@@ -109,6 +110,22 @@ async def _read_reply(
     if not read_transcript:
         raise ValueError("OpenCode did not complete a transcript read")
     return "\n".join(part["text"] for part in reply["content"] if part["type"] == "text")
+
+
+def _validate_reply(reply: str, layout: Layout) -> BaseModel:
+    """Normalize string bullets only inside the selected takeaway sections."""
+    data = _REPLY.validate_json(reply)
+    for section in layout.sections:
+        items = data.get(section.id)
+        if not isinstance(section, TakeawaysSection) or not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("bullets"), list):
+                item["bullets"] = [
+                    {"text": bullet} if isinstance(bullet, str) else bullet
+                    for bullet in item["bullets"]
+                ]
+    return layout.response_model.model_validate(data)
 
 
 class OpenCodeAnalyzer:
@@ -220,7 +237,7 @@ class OpenCodeAnalyzer:
                 raise
 
         try:
-            response = self._layout.response_model.model_validate_json(reply)
+            response = _validate_reply(reply, self._layout)
         except ValidationError:
             # The worker can include the exception in a Discord failure notice.
             raise ValueError("OpenCode returned invalid takeaway JSON") from None

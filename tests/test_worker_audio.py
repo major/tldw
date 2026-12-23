@@ -544,10 +544,11 @@ async def test_process_record_audio_classifies_429_as_rate_limited_and_streaks(
 
 
 @pytest.mark.parametrize(
-    ("message", "reason"),
+    ("message", "reason", "delay"),
     [
-        ("HTTP Error 403: Forbidden", "403"),
-        ("Sign in to confirm you're not a bot", "bot confirmation"),
+        ("HTTP Error 403: Forbidden", "403", 1800),
+        ("Forbidden", "403", 1800),
+        ("Sign in to confirm you're not a bot", "bot confirmation", 3600),
     ],
 )
 async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_streak(
@@ -556,6 +557,7 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
     monkeypatch: pytest.MonkeyPatch,
     message: str,
     reason: str,
+    delay: int,
 ) -> None:
     """Retry after the access failure, clear the 429 streak, and alert."""
     # Arrange
@@ -589,7 +591,7 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
 
     # Assert
     assert queue_store.counts() == {"pending": 1}
-    retry_at = failed_at + 1800.0
+    retry_at = failed_at + delay
     assert queue_store.next_due(now=retry_at - 1.0) is None
     updated = _fetch(queue_store, retry_at)
     assert updated.next_attempt_at == retry_at
@@ -600,6 +602,22 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
     assert alert.stage == "download"
     assert alert.retrying is True
     assert reason in alert.reason
+
+    monkeypatch.setattr(worker, "time", time)
+    await _run_audio(
+        queue_store,
+        settings,
+        now=retry_at,
+        download=FakeDownload(
+            [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
+        ),
+        compress=FakeCompress(creates=True),
+        transcribe=FakeTranscribe(transcripts=["hello world"]),
+        analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
+        sender=CountingSend(),
+        embeds_sender=CountingSendEmbeds(),
+    )
+    assert queue_store.counts() == {"pending": 0, "DONE": 1}
 
 
 @pytest.mark.parametrize("include_live", [False, True])

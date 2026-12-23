@@ -72,7 +72,7 @@ def _fetch(queue_store: QueueStore, now: float) -> QueueRecord:
     return record
 
 
-def _download_should_not_run(*args: object, **kwargs: object) -> DownloadResult:
+async def _download_should_not_run(*args: object, **kwargs: object) -> DownloadResult:
     """Download fake that fails the test if it is ever called."""
     raise AssertionError("download should not have been called")
 

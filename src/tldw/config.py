@@ -99,6 +99,7 @@ class Settings(BaseSettings):
         TLDW_AUDIO_DIR: directory for raw audio downloads and compressed artifacts.
         TLDW_AUDIO_FORMAT: output container for ffmpeg; must be in OpenAI's accepted set.
         TLDW_AUDIO_BITRATE: target bitrate for ffmpeg Opus encoding.
+        TLDW_DOWNLOAD_TIMEOUT_SECONDS: wall-clock deadline for one yt-dlp invocation.
         TLDW_FFMPEG_TIMEOUT_SECONDS: per-call ffmpeg timeout.
         TLDW_TRANSCRIBE_MODEL: OpenAI speech-to-text model name.
         TLDW_TRANSCRIBE_LANGS: JSON list of ISO-639-1 language hints for transcription.
@@ -177,6 +178,7 @@ class Settings(BaseSettings):
     audio_dir: Path = Path("audio")
     audio_format: str = "webm"
     audio_bitrate: str = "32k"
+    download_timeout_seconds: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     ffmpeg_timeout_seconds: float = Field(default=900.0, gt=0)
 
     # OpenAI speech-to-text. ``gpt-transcribe`` is the current model; the

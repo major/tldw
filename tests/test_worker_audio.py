@@ -104,21 +104,24 @@ class FakeDownload:
         self._results = list(results)
         self.call_count = 0
         self.last_url: str | None = None
-        self.last_opts: dict[str, object] | None = None
+        self.include_live: bool | None = None
+        self.timeout_s: float | None = None
         self.last_dest_dir: Path | None = None
         self._order = order
 
-    def __call__(
+    async def __call__(
         self,
         url: str,
         *,
-        opts: dict[str, object],
-        ydl_class: object | None = None,
+        include_live: bool,
+        cookies_file: Path | None,
+        timeout_s: float,
         dest_dir: Path,
     ) -> DownloadResult:
         self.call_count += 1
         self.last_url = url
-        self.last_opts = opts
+        self.include_live = include_live
+        self.timeout_s = timeout_s
         self.last_dest_dir = dest_dir
         if self._order is not None:
             self._order.append("download")
@@ -679,8 +682,7 @@ async def test_live_skip_is_terminal_without_failure_or_downstream_calls(
     )
 
     # Assert
-    assert download.last_opts is not None
-    assert download.last_opts["_tldw_include_live"] is include_live
+    assert download.include_live is include_live
     assert queue_store.counts() == {"pending": 0, "SKIPPED_LIVE": 1}
     assert queue_store.next_due(now=now + 100_000) is None
     assert queue_store.next_failure_alert() is None
@@ -725,6 +727,47 @@ async def test_process_record_audio_unavailable_marks_give_up(
 
     # Assert
     assert queue_store.counts() == {"pending": 0, "GIVE_UP_UNAVAILABLE": 1}
+
+
+async def test_timeout_does_not_block_next_video_or_later_success(
+    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_settings(
+        tmp_path, audio_dir=tmp_path / "audio", download_timeout_seconds=120,
+        poll_base_seconds=30, discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        discord_alert_user_id="123456789012345678", openai_api_key="sk-test",
+    )
+    _enqueue(queue_store, 1000)
+    _enqueue(queue_store, 1001, "second")
+    download = FakeDownload([
+        DownloadResult(ProbeState.TIMEOUT, None, "download_timeout"),
+        DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path, "second.webm")), None),
+        DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None),
+    ])
+
+    async def process(now: float) -> None:
+        await _run_audio(
+            queue_store, settings, now=now, download=download,
+            compress=FakeCompress(creates=True), transcribe=FakeTranscribe(transcripts=["ok"]),
+            analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
+            sender=CountingSend(), embeds_sender=CountingSendEmbeds(),
+        )
+
+    with monkeypatch.context() as clock:
+        clock.setattr(worker, "time", SimpleNamespace(time=lambda: 1120))
+        await process(1000)
+    assert download.timeout_s == 120
+    assert queue_store.read_circuit().failure_count == 0
+    alert = queue_store.next_failure_alert()
+    assert alert and alert.retrying and "timed out" in alert.reason
+    assert _fetch(queue_store, 1120).video_id == "second"
+    await process(1120)
+    assert queue_store.next_due(now=1149) is None
+    retry = _fetch(queue_store, 1150)
+    assert retry.video_id == _VIDEO_ID and retry.detail == "download_timeout"
+    assert retry.attempts == 1
+    await process(1150)
+    assert queue_store.counts() == {"pending": 0, "DONE": 2}
 
 
 async def test_process_record_audio_not_ready_reschedules_with_poll_backoff(

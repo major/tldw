@@ -442,7 +442,7 @@ class QueueStore:
         self._ensure_open()
         if now is None:
             now = time.time()
-        assignments = ["attempts = attempts + 1", "last_attempt_at = ?"]
+        assignments = ["attempts = attempts + 1", "last_attempt_at = ?", "detail = NULL"]
         params: list[object] = [now]
         if next_attempt_at is not None:
             assignments.append("next_attempt_at = ?")
@@ -482,6 +482,7 @@ class QueueStore:
         transcript_path: str | None = None,
         audio_path: str | None = None,
         rate_limit_streak: int | None = None,
+        detail: str | None = None,
         now: float | None = None,
     ) -> None:
         """Update schedule, paths, or rate-limit streak in place.
@@ -510,6 +511,9 @@ class QueueStore:
         if rate_limit_streak is not None:
             assignments.append("rate_limit_streak = ?")
             params.append(rate_limit_streak)
+        if detail is not None:
+            assignments.append("detail = ?")
+            params.append(detail)
         if not assignments:
             # Nothing to change; skip the UPDATE and the commit entirely.
             return

@@ -104,7 +104,7 @@ class TerminalState(StrEnum):
 
     DONE means the transcript was fetched and delivered. The GIVE_UP_* values
     record the four ways the worker stops trying: the 48 hour cutoff with no
-    captions ever seen, a video that is gone or bot-checked, a 429 budget that
+    captions ever seen, a private or removed video, a 429 budget that
     has been exhausted, and an audio transcription the API rejected with a
     permanent 4xx error (for example a corrupt upload). SKIPPED_LIVE is a
     normal content-policy skip, not a failure.

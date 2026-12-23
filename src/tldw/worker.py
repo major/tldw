@@ -611,7 +611,7 @@ async def _download_stage(
             )
         return None
 
-    if result.state is ProbeState.FORBIDDEN:
+    if result.state in (ProbeState.FORBIDDEN, ProbeState.AUTH_REQUIRED):
         # Start the retry delay at failure time, not when the download started.
         failed_at = time.time()
         record_failure(
@@ -619,7 +619,9 @@ async def _download_stage(
             store,
             record,
             "download",
-            "Audio download failed with HTTP 403. Retrying in 30 minutes.",
+            "YouTube requested bot confirmation. Retrying in 30 minutes."
+            if result.state is ProbeState.AUTH_REQUIRED
+            else "Audio download failed with HTTP 403. Retrying in 30 minutes.",
             True,
             failed_at,
         )

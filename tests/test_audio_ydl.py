@@ -466,16 +466,19 @@ def test_download_audio_classifies_429_as_rate_limited(
 
 
 @pytest.mark.parametrize(
-    ("message", "detail"),
+    ("message", "state", "detail"),
     [
-        ("Private video", "unavailable"),
-        ("Forbidden - You must be signed in to watch this video", "forbidden"),
+        ("Private video", ProbeState.UNAVAILABLE, "unavailable"),
+        ("This video is private", ProbeState.UNAVAILABLE, "unavailable"),
+        ("This video has been removed by the uploader", ProbeState.UNAVAILABLE, "unavailable"),
+        ("Sign in to confirm you're not a bot", ProbeState.AUTH_REQUIRED, "auth_required"),
+        ("Sign in to confirm you’re not a bot", ProbeState.AUTH_REQUIRED, "auth_required"),
     ],
 )
-def test_download_audio_classifies_unavailable(
-    tmp_path: Path, message: str, detail: str
+def test_download_audio_distinguishes_challenges_from_unavailable(
+    tmp_path: Path, message: str, state: ProbeState, detail: str
 ) -> None:
-    """A permanent download error becomes UNAVAILABLE."""
+    """Only explicit privacy and removal errors are permanent."""
     # Arrange
     dest = tmp_path / "audio"
     opts = build_audio_ydl_opts(dest)
@@ -485,7 +488,7 @@ def test_download_audio_classifies_unavailable(
     result = download_audio(_SHORT_URL, opts=opts, ydl_class=ydl, dest_dir=dest)
 
     # Assert
-    assert result.state == ProbeState.UNAVAILABLE
+    assert result.state == state
     assert result.path is None
     assert result.detail == detail
 
@@ -495,12 +498,14 @@ def test_download_audio_classifies_unavailable(
     [
         "unable to download video data: HTTP Error 403: Forbidden",
         "HTTP Error 403",
+        "Forbidden",
+        "Forbidden - You must be signed in to watch this video",
     ],
 )
 def test_download_audio_classifies_403_as_forbidden(
     tmp_path: Path, message: str
 ) -> None:
-    """An explicit HTTP 403 is retryable with or without a Forbidden suffix."""
+    """HTTP 403 and bare Forbidden are retryable."""
     # Arrange
     dest = tmp_path / "audio"
     opts = build_audio_ydl_opts(dest)
@@ -569,12 +574,21 @@ def test_download_audio_logs_sanitized_403(
         assert secret not in caplog.text
 
 
-def test_download_audio_classifies_unknown_as_not_ready(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "message",
+    [
+        "mystery extractor glitch",
+        "This video is unavailable",
+        "Requested format is not available",
+        "Connection terminated",
+    ],
+)
+def test_download_audio_classifies_unknown_as_not_ready(tmp_path: Path, message: str) -> None:
     """An unseen download error is retryable and keeps the raw detail."""
     # Arrange
     dest = tmp_path / "audio"
     opts = build_audio_ydl_opts(dest)
-    ydl = _fake(error=DownloadError("mystery extractor glitch"))
+    ydl = _fake(error=DownloadError(message))
 
     # Act
     result = download_audio(_SHORT_URL, opts=opts, ydl_class=ydl, dest_dir=dest)

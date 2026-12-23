@@ -543,10 +543,21 @@ async def test_process_record_audio_classifies_429_as_rate_limited_and_streaks(
     assert transcribe.call_count == 0
 
 
-async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("HTTP Error 403: Forbidden", "403"),
+        ("Sign in to confirm you're not a bot", "bot confirmation"),
+    ],
+)
+async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_streak(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    reason: str,
 ) -> None:
-    """Retry 30 minutes after the 403 failure, clear the 429 streak, and alert."""
+    """Retry after the access failure, clear the 429 streak, and alert."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -560,7 +571,7 @@ async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
     monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: failed_at))
     _enqueue(queue_store, now)
     queue_store.reschedule(_VIDEO_ID, rate_limit_streak=2)
-    state, detail = classify_error("HTTP Error 403: Forbidden")
+    state, detail = classify_error(message)
     download = FakeDownload([DownloadResult(state, None, detail)])
 
     # Act
@@ -588,7 +599,7 @@ async def test_process_record_audio_retries_403_and_resets_rate_limit_streak(
     assert alert.video_id == _VIDEO_ID
     assert alert.stage == "download"
     assert alert.retrying is True
-    assert "403" in alert.reason
+    assert reason in alert.reason
 
 
 @pytest.mark.parametrize("include_live", [False, True])

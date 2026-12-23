@@ -4,14 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from helpers import make_settings
 from tldw.audio import ProbeState
-from tldw.circuit import Cooldowns, access_failure, blocked
+from tldw.circuit import access_failure, blocked
 from tldw.queue import QueueStore, open_store
 
 
 def fail(store: QueueStore, now: float, state: ProbeState, video: str = 'a') -> float | None:
     return access_failure(
-        store, state, video, topic_id='news', now=now, cooldowns=Cooldowns()
+        store, state, video, topic_id="news", now=now, settings=make_settings()
     )
 
 

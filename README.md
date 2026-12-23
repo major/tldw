@@ -54,6 +54,10 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_POLL_BASE_SECONDS` | No | `600` | First retry delay in seconds |
 | `TLDW_POLL_CAP_SECONDS` | No | `3600` | Maximum poll backoff delay in seconds |
 | `TLDW_GIVEUP_SECONDS` | No | `172800` | Stop retrying a video after this many seconds |
+| `TLDW_YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS` | No | `900` | Initial download pause after HTTP 429 |
+| `TLDW_YOUTUBE_AUTH_COOLDOWN_SECONDS` | No | `3600` | Initial download pause after a bot challenge |
+| `TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS` | No | `1800` | Retry delay for isolated HTTP 403 errors and initial pause for widespread 403s |
+| `TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS` | No | `21600` | Maximum pause after failed recovery probes |
 | `TLDW_YTDLP_COOKIES_FILE` | No | unset | Optional path to a Netscape-format cookies file. Improves reliability when YouTube applies bot checks |
 | `TLDW_OPENAI_API_KEY` | Yes (for worker) | unset | API key required for audio transcription; the worker exits without it |
 | `TLDW_OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Base URL for the audio transcription API |
@@ -85,17 +89,25 @@ For opt-in topic routing and a safe migration, see [Topics YAML](docs/topics.md)
 
 In legacy mode, when `TLDW_DISCORD_WEBHOOK_URL` is unset, the lifespan does not start the transcript worker. Videos are still enqueued, but nothing is downloaded or sent. Configure the destination and restart to drain the persistent queue. In topic mode, enabled topics require destinations at startup. If no configured topic has a usable destination, the worker is skipped and existing queued work remains stored. When all topics are disabled, new notifications are dropped rather than queued.
 
-Set `TLDW_DISCORD_ALERT_USER_ID` to opt in to operational failure alerts in the same channel as summaries, using the same webhook. The SQLite queue persists the first failure per video and stage, including across restarts; existing terminal videos are not backfilled. Deduplication is not global, so a shared quota incident can alert for each affected video. Queued alerts show the failure time and the video's current status. Delivery is at least once, so a crash after Discord accepts an alert can rarely cause a duplicate. A Discord outage cannot be reported to Discord until it recovers. Startup configuration failures, including a missing API key, are not monitored by these alerts. Unset the ID to disable alert creation and delivery without disabling summaries.
+Set `TLDW_DISCORD_ALERT_USER_ID` to opt in to operational failure alerts in the same channel as summaries, using the same webhook. The SQLite queue persists the first failure per video and stage, including across restarts; existing terminal videos are not backfilled. Queued video alerts show the failure time and the video's current status. For a shared YouTube outage, the worker sends one pause alert and one recovery alert, both to the topic that triggered the original pause. Extending the pause does not send another alert.
+
+Delivery is at least once, so a crash after Discord accepts an alert can rarely cause a duplicate. A Discord outage cannot be reported to Discord until it recovers. Startup configuration failures, including a missing API key, are not monitored by these alerts. Unset the ID to disable alert creation and delivery without disabling summaries.
 
 ### Persistent storage
 
 `TLDW_QUEUE_FILE` (and its parent directory) and `TLDW_TRANSCRIPT_DIR` must live on persistent storage: a named volume in compose, a PersistentVolumeClaim in Kubernetes. An `emptyDir` or a container-local path loses the queue when the pod is rescheduled. Because the PubSubHubbub hub does not redeliver a notification after a 200 response, a lost queue means those videos are silently dropped.
 
-### Cookies for bot-checked egress IPs :cookie:
+### YouTube download pauses
 
-When YouTube asks you to `Sign in to confirm you're not a bot`, the worker keeps the video pending and retries one hour after the failure. HTTP 403 or `Forbidden` retries after 30 minutes. Both reset the video's consecutive HTTP 429 count. These retries are still subject to the overall retry window.
+The worker pauses new YouTube downloads **across all topics** after HTTP 429 (15 minutes by default), a `Sign in to confirm you're not a bot` challenge (one hour), or HTTP 403 on three distinct videos within ten minutes (30 minutes). SQLite preserves the pause across restarts. Transcription, analysis, and delivery continue when the required files are cached.
+
+After the pause, the worker tries one eligible download. Success resumes downloads. Another shared failure doubles the pause up to the configured maximum (six hours by default). All four cooldown settings must be positive seconds, and the maximum must be at least as long as each initial pause.
+
+Deferred downloads do not count as attempts. Repeated HTTP 429 responses no longer cause the worker to give up on a video, but the overall retry window (`TLDW_GIVEUP_SECONDS`, 48 hours from enqueue by default) continues to run during a pause.
 
 A generic “video unavailable” message or missing format triggers normal retry backoff. Explicitly private or removed videos are terminal. The worker does not automatically retry older `GIVE_UP_UNAVAILABLE` records because some may be genuinely unavailable.
+
+### Cookies for bot-checked egress IPs :cookie:
 
 If bot challenges persist or `yt-dlp` repeatedly logs `ERROR: Did not get any data blocks`, check that the worker can read a current cookies file from a browser session signed in to YouTube. Export cookies in Netscape format with an extension such as "Get cookies.txt LOCALLY" (Firefox) or "cookies.txt" (Chrome), then save the file somewhere the worker can read, for example `/data/youtube-cookies.txt`, and point `TLDW_YTDLP_COOKIES_FILE` at it.
 
@@ -121,7 +133,7 @@ containers:
 
 YouTube session cookies expire, typically after a few weeks of inactivity. When they go stale the original symptom comes back, so refresh the file from the browser and restart the pod.
 
-If a YouTube audio download fails with HTTP 403, tldw reschedules it for 30 minutes after each failure while the video is within `TLDW_GIVEUP_SECONDS` (48 hours from enqueue by default). This fixed delay is separate from poll backoff.
+An isolated HTTP 403 or `Forbidden` retries after `TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS` (30 minutes by default), independently of poll backoff. Repeated failures on the same video alone do not pause other downloads.
 
 Search worker logs for `yt-dlp HTTP 403:` to see whether the failure happened before the media download (`stage=extract`) or after yt-dlp selected a format and began the download stage (`stage=download`). When available, the log includes the format ID, extension, protocol, and selected media hostname, not the full media URL or request headers.
 

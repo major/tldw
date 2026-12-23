@@ -53,7 +53,7 @@ from tldw.audio import compress_audio as audio_compress
 from tldw.audio import download_audio as audio_download
 from tldw.alerts import flush_failure_alert, record_failure
 from tldw.backoff import backoff_delay
-from tldw.circuit import Cooldowns, access_failure, blocked
+from tldw.circuit import access_failure, blocked
 from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
@@ -583,18 +583,17 @@ async def _download_stage(
         ProbeState.RATE_LIMITED, ProbeState.AUTH_REQUIRED, ProbeState.FORBIDDEN
     ):
         failed_at = time.time()
-        cooldowns = Cooldowns()
         deadline = access_failure(
             store, result.state, record.video_id,
             topic_id=record.topic_id if settings.discord_alert_user_id else None,
-            now=failed_at, cooldowns=cooldowns,
+            now=failed_at, settings=settings,
         )
         if deadline is None:
             record_failure(
                 settings, store, record, "download",
                 "Audio download failed with HTTP 403.", True, failed_at,
             )
-            deadline = failed_at + cooldowns.forbidden
+            deadline = failed_at + settings.youtube_forbidden_cooldown_seconds
         store.reschedule(
             record.video_id,
             next_attempt_at=deadline,

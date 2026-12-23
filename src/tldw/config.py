@@ -81,6 +81,10 @@ class Settings(BaseSettings):
         TLDW_POLL_BASE_SECONDS: first retry delay for the worker, in seconds.
         TLDW_POLL_CAP_SECONDS: maximum retry delay for the worker, in seconds.
         TLDW_GIVEUP_SECONDS: stop retrying a video after this many seconds.
+        TLDW_YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS: pause downloads after HTTP 429.
+        TLDW_YOUTUBE_AUTH_COOLDOWN_SECONDS: pause downloads after a bot challenge.
+        TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS: retry delay and shared pause for HTTP 403.
+        TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS: cap on pauses after failed recovery probes.
         TLDW_YTDLP_COOKIES_FILE: optional Netscape-format cookies file.
         TLDW_OPENAI_API_KEY: API key for audio transcription.
         TLDW_OPENAI_BASE_URL: base URL for the audio transcription API.
@@ -142,6 +146,11 @@ class Settings(BaseSettings):
     # ge=0 rejects a negative window at startup instead of silently never
     # giving up. Pydantic raises a clear ValidationError naming the field.
     giveup_seconds: float = Field(default=172800.0, ge=0)  # 48 hours
+
+    youtube_rate_limit_cooldown_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
+    youtube_auth_cooldown_seconds: float = Field(default=3600, gt=0, allow_inf_nan=False)
+    youtube_forbidden_cooldown_seconds: float = Field(default=1800, gt=0, allow_inf_nan=False)
+    youtube_max_cooldown_seconds: float = Field(default=21600, gt=0, allow_inf_nan=False)
 
     # Optional yt-dlp cookies (Netscape format) for reliability.
     ytdlp_cookies_file: Path | None = None
@@ -252,6 +261,20 @@ class Settings(BaseSettings):
         ):
             raise ValueError("opencode_url must be an HTTPS origin")
         return url.geturl().rstrip("/")
+
+    @model_validator(mode="after")
+    def _validate_youtube_cooldowns(self) -> Settings:
+        """Keep every initial pause within the recovery cap."""
+        if self.youtube_max_cooldown_seconds < max(
+            self.youtube_rate_limit_cooldown_seconds,
+            self.youtube_auth_cooldown_seconds,
+            self.youtube_forbidden_cooldown_seconds,
+        ):
+            raise ValueError(
+                "TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS must be at least as long as "
+                "each initial YouTube cooldown"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_opencode_settings(self) -> Settings:

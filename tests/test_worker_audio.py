@@ -507,7 +507,10 @@ async def test_process_record_audio_skips_download_and_compress_when_transcript_
 async def test_shared_429_drains_only_cached_work_across_topics(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:
-    settings = make_settings(tmp_path, openai_api_key="sk-test", audio_dir=tmp_path)
+    settings = make_settings(
+        tmp_path, openai_api_key="sk-test", audio_dir=tmp_path,
+        youtube_rate_limit_cooldown_seconds=123,
+    )
     topics = {
         key: Topic(key, True, (), "prompt", "HOOK", f"https://example.org/{key}")
         for key in ("default", "second")
@@ -547,7 +550,9 @@ async def test_shared_429_drains_only_cached_work_across_topics(
     first = read_queue_row(settings.queue_file, "0")
     assert first["attempts"] == 1
     assert first["rate_limit_streak"] == 0
-    assert first["next_attempt_at"] == queue_store.read_circuit().blocked_until
+    state = queue_store.read_circuit()
+    assert state.last_failure_at is not None
+    assert first["next_attempt_at"] == state.blocked_until == state.last_failure_at + 123
     stale = read_queue_row(settings.queue_file, "1")
     assert stale["attempts"] == 0
     assert stale["audio_path"] is None

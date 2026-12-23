@@ -59,6 +59,48 @@ def test_settings_loads_from_env(
     assert settings.channel_ids_env_override is None
 
 
+def test_youtube_cooldowns_allow_cap_equal_to_longest_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap may equal the longest configured pause."""
+    monkeypatch.setenv("TLDW_YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS", "20")
+    monkeypatch.setenv("TLDW_YOUTUBE_AUTH_COOLDOWN_SECONDS", "10")
+    monkeypatch.setenv("TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS", "30")
+    monkeypatch.setenv("TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS", "30")
+
+    settings = Settings()
+
+    assert settings.youtube_rate_limit_cooldown_seconds == 20
+    assert settings.youtube_auth_cooldown_seconds == 10
+    assert settings.youtube_forbidden_cooldown_seconds == 30
+    assert settings.youtube_max_cooldown_seconds == 30
+
+
+@pytest.mark.parametrize("kind", ["rate_limit", "auth", "forbidden", "max"])
+@pytest.mark.parametrize("seconds", ["0", "-1", "inf", "nan"])
+def test_youtube_cooldowns_require_positive_finite_seconds(
+    monkeypatch: pytest.MonkeyPatch, kind: str, seconds: str
+) -> None:
+    """Invalid durations must not disable or indefinitely pause downloads."""
+    field = f"youtube_{kind}_cooldown_seconds"
+    monkeypatch.setenv(f"TLDW_{field.upper()}", seconds)
+
+    with pytest.raises(ValidationError, match=field):
+        Settings()
+
+
+@pytest.mark.parametrize("kind", ["RATE_LIMIT", "AUTH", "FORBIDDEN"])
+def test_youtube_cooldowns_reject_initial_delay_above_cap(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Check each trigger against the cap, not just the longest default."""
+    monkeypatch.setenv("TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS", "4000")
+    monkeypatch.setenv(f"TLDW_YOUTUBE_{kind}_COOLDOWN_SECONDS", "4001")
+
+    with pytest.raises(ValidationError, match="TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS"):
+        Settings()
+
+
 def test_settings_defaults_when_no_env(
     settings_kwargs: Callable[..., dict[str, Any]],
 ) -> None:

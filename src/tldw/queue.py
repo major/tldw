@@ -28,6 +28,7 @@ between durability and latency.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -42,6 +43,8 @@ __all__ = [
     "TerminalState",
     "QueueRecord",
     "QueueStore",
+    "YouTubeCircuit",
+    "CircuitAlert",
     "open_store",
 ]
 
@@ -50,8 +53,8 @@ logger = logging.getLogger(__name__)
 # The videos table is the whole queue. ``terminal_state`` is NULL while a video
 # is still pending and holds a TerminalState value once resolved. The partial
 # index covers only pending rows, which is exactly the set next_due scans, so
-# it stays small even as completed history grows. ``rate_limit_streak`` counts
-# consecutive 429 outcomes for the row; any other outcome resets it to 0.
+# it stays small even as completed history grows. ``rate_limit_streak`` is
+# retained for historical rows; new 429s are tracked by the shared circuit.
 # ``audio_path`` holds the path to the compressed audio file on disk once the
 # download + compress stages have finished; the worker skips both stages on a
 # later pass when this column is set.
@@ -78,6 +81,24 @@ CREATE TABLE IF NOT EXISTS videos (
 CREATE INDEX IF NOT EXISTS idx_due
     ON videos(next_attempt_at)
     WHERE terminal_state IS NULL;
+CREATE TABLE IF NOT EXISTS youtube_circuit (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    blocked_until REAL NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    last_failure_at REAL,
+    last_success_at REAL,
+    topic_id TEXT,
+    forbidden TEXT NOT NULL DEFAULT '{}'
+);
+INSERT OR IGNORE INTO youtube_circuit (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS youtube_alerts (
+    id INTEGER PRIMARY KEY,
+    topic_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    blocked_until REAL NOT NULL,
+    pending INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS failure_alerts (
     video_id TEXT NOT NULL,
     stage TEXT NOT NULL,
@@ -156,6 +177,26 @@ class FailureAlert:
     current_terminal_state: str | None
     current_detail: str | None
     topic_id: str = "default"
+
+
+@dataclass(frozen=True, slots=True)
+class CircuitAlert:
+    id: int
+    topic_id: str
+    reason: str
+    blocked_until: float
+    pending: int
+
+
+@dataclass(frozen=True, slots=True)
+class YouTubeCircuit:
+    blocked_until: float
+    failure_count: int
+    reason: str | None
+    last_failure_at: float | None
+    last_success_at: float | None
+    topic_id: str | None
+    forbidden: dict[str, float]
 
 
 class QueueStore:
@@ -281,8 +322,79 @@ class QueueStore:
         self._conn.commit()
         return cursor.rowcount > 0
 
+    def read_circuit(self) -> YouTubeCircuit:
+        self._ensure_open()
+        row = self._conn.execute("SELECT * FROM youtube_circuit").fetchone()
+        return YouTubeCircuit(
+            row["blocked_until"], row["failure_count"], row["reason"],
+            row["last_failure_at"], row["last_success_at"], row["topic_id"],
+            json.loads(row["forbidden"]),
+        )
+
+    def save_forbidden(self, observations: dict[str, float]) -> None:
+        self._ensure_open()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE youtube_circuit SET forbidden = ?", (json.dumps(observations),)
+            )
+
+    def open_circuit(
+        self, *, blocked_until: float, failure_count: int, reason: str,
+        now: float, topic_id: str | None,
+    ) -> None:
+        """Preserve the original alert route through failed recovery probes."""
+        previous = self.read_circuit()
+        if previous.failure_count:
+            topic_id = previous.topic_id
+        with self._conn:
+            self._conn.execute(
+                "UPDATE youtube_circuit SET blocked_until = ?, failure_count = ?, "
+                "reason = ?, last_failure_at = ?, topic_id = ?, forbidden = '{}'",
+                (blocked_until, failure_count, reason, now, topic_id),
+            )
+            if not previous.failure_count and topic_id is not None:
+                self._queue_circuit_alert(blocked_until)
+
+    def reset_circuit(self, *, now: float) -> None:
+        """Record successful downloads without discarding recent isolated 403s."""
+        self._ensure_open()
+        with self._conn:
+            self._queue_circuit_alert(0)
+            self._conn.execute(
+                "UPDATE youtube_circuit SET blocked_until = 0, failure_count = 0, "
+                "reason = NULL, topic_id = NULL, last_success_at = ?", (now,)
+            )
+
+    def _queue_circuit_alert(self, deadline: float) -> None:
+        """Snapshot the transition in the same transaction as the circuit change."""
+        self._conn.execute(
+            "INSERT INTO youtube_alerts (topic_id, reason, blocked_until, pending) "
+            "SELECT topic_id, reason, ?, "
+            "(SELECT COUNT(*) FROM videos WHERE terminal_state IS NULL) "
+            "FROM youtube_circuit WHERE topic_id IS NOT NULL",
+            (deadline,),
+        )
+
+    def next_circuit_alert(self, *, topic_ids: Collection[str]) -> CircuitAlert | None:
+        self._ensure_open()
+        if not topic_ids:
+            return None
+        placeholders = ",".join("?" for _ in topic_ids)
+        row = self._conn.execute(
+            f"SELECT * FROM youtube_alerts WHERE topic_id IN ({placeholders}) "
+            "ORDER BY id LIMIT 1",
+            tuple(topic_ids),
+        ).fetchone()
+        return CircuitAlert(**row) if row is not None else None
+
+    def mark_circuit_alert_sent(self, alert_id: int) -> None:
+        self._ensure_open()
+        with self._conn:
+            self._conn.execute("DELETE FROM youtube_alerts WHERE id = ?", (alert_id,))
+
     def next_due(
-        self, now: float | None = None, *, topic_ids: Collection[str] | None = None
+        self, now: float | None = None, *, topic_ids: Collection[str] | None = None,
+        cached_only: bool = False,
     ) -> QueueRecord | None:
         """Return the oldest pending record due at or before ``now``, else None."""
         self._ensure_open()
@@ -295,10 +407,15 @@ class QueueStore:
             if topic_ids is None
             else (" AND topic_id IN (" + ",".join("?" for _ in topic_ids) + ")")
         )
+        cache_filter = (
+            " AND (audio_path IS NOT NULL OR transcript_path IS NOT NULL)"
+            if cached_only else ""
+        )
         row = self._conn.execute(
             "SELECT * FROM videos "
             "WHERE terminal_state IS NULL AND next_attempt_at <= ? "
             + topic_filter
+            + cache_filter
             + " ORDER BY next_attempt_at LIMIT 1",
             (now, *(topic_ids or ())),
         ).fetchone()

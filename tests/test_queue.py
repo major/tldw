@@ -24,6 +24,42 @@ from tldw.queue import (
 )
 
 
+def test_circuit_migration_restart_and_recovery(tmp_path: Path) -> None:
+    path = tmp_path / "queue.sqlite3"
+    store = open_store(path)
+    store.enqueue(make_video_entry("pending"), now=1)
+    original = store.next_due(now=2)
+    store.close()
+    db = sqlite3.connect(path)
+    db.execute("DROP TABLE youtube_circuit")
+    db.close()
+
+    store = open_store(path)
+    assert store.read_circuit().failure_count == 0
+    store.open_circuit(
+        blocked_until=901, failure_count=1, reason="HTTP 429", now=1, topic_id="news"
+    )
+    store.close()
+
+    store = open_store(path)
+    state = store.read_circuit()
+    assert state.blocked_until == 901
+    assert state.failure_count == 1
+    assert state.reason == "HTTP 429"
+    assert state.topic_id == "news"
+    store.reset_circuit(now=902)
+    store.close()
+
+    store = open_store(path)
+    recovered = store.read_circuit()
+    assert recovered.blocked_until == recovered.failure_count == 0
+    assert recovered.reason is None
+    assert recovered.last_failure_at == 1
+    assert recovered.last_success_at == 902
+    assert store.next_due(now=902) == original
+    store.close()
+
+
 def test_open_store_creates_db_file_when_missing(tmp_path: Path) -> None:
     """Opening a store at a nonexistent path creates the database file."""
     # Arrange

@@ -75,6 +75,14 @@ spec:
               value: "3600"
             - name: TLDW_GIVEUP_SECONDS
               value: "172800"
+            - name: TLDW_YOUTUBE_RATE_LIMIT_COOLDOWN_SECONDS
+              value: "900"
+            - name: TLDW_YOUTUBE_AUTH_COOLDOWN_SECONDS
+              value: "3600"
+            - name: TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS
+              value: "1800"
+            - name: TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS
+              value: "21600"
             - name: TLDW_TRANSCRIPT_LINES
               value: "10"
           volumeMounts:

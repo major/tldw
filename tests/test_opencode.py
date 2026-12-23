@@ -368,6 +368,7 @@ async def test_opencode_custom_layout_prompt_validation_and_cap(
     assert "Add a short note when useful." in prompt
     assert "List supporting details." in prompt
     assert "Rank the takeaways most important first." in prompt
+    assert '"bullets": [{"text": "Supporting detail"}]' in prompt
     assert '"verdict"' in prompt
     assert '"details"' in prompt
     assert '"notes"' in prompt

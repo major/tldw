@@ -53,6 +53,11 @@ def format_layout(layout: Layout) -> str:
         instructions = section.instructions.strip()
         if instructions:
             line += f". {instructions}"
+        if isinstance(section, TakeawaysSection):
+            line += (
+                '\n  Use objects for each takeaway’s bullets, for example: '
+                '"bullets": [{"text": "Supporting detail"}]'
+            )
         lines.append(line)
     return "\n".join(lines)
 

@@ -63,7 +63,7 @@ def _alert_content(alert: CircuitAlert | FailureAlert) -> str:
             # Older rows from before the error-notice change.
             disposition = "Delivered using a plain transcript fallback."
         elif alert.current_detail == "llm_error":
-            disposition = "Posted an error notice; no summary was generated."
+            disposition = "No summary was generated; no automatic retry."
         else:
             disposition = "Video summary delivered successfully."
     elif alert.current_terminal_state == "SKIPPED_LIVE":

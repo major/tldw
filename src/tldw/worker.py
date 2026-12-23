@@ -876,8 +876,8 @@ async def _llm_and_send_stage(
 
     A transient LLM failure reschedules without posting or alerting until
     ``DEFAULT_MAX_LLM_ATTEMPTS`` calls have run. A permanent failure, or a
-    transient one on the final call, posts an error notice that never includes
-    transcript text, then marks the record DONE with ``llm_error``. A record that
+    transient one on the final call, queues an alert or posts a plain notice,
+    then marks the record DONE with ``llm_error``. A record that
     already used every attempt skips the LLM and gets the same notice. An empty
     transcript or a missing analyzer sends the plain digest. A send failure
     reschedules without bumping attempts.
@@ -902,22 +902,15 @@ async def _llm_and_send_stage(
         store.mark_terminal(record.video_id, TerminalState.DONE, detail=detail)
 
     async def _send_llm_error(line: str) -> None:
-        """Post a one-line error notice, record the failure, then mark DONE.
-
-        ``line`` comes from ``_llm_error_line`` or the attempts-used-up message,
-        so the notice never carries transcript text.
-        """
-        message = format_message(record.title, record.channel_name, record.url, [line])
-        await send(client, settings.discord_webhook_url, message)
-        record_failure(
-            settings,
-            store,
-            record,
-            "analysis",
-            "Analysis failed; posted an error notice.",
-            False,
-            now,
-        )
+        """Persist or send the only failure notice before marking the video done."""
+        if settings.discord_alert_user_id:
+            # This alert replaces the plain notice, so persistence must succeed.
+            store.enqueue_failure_alert(
+                record.video_id, "analysis", "Summary generation failed.", False
+            )
+        else:
+            message = format_message(record.title, record.channel_name, record.url, [line])
+            await send(client, settings.discord_webhook_url, message)
         store.mark_terminal(record.video_id, TerminalState.DONE, detail="llm_error")
 
     try:

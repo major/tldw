@@ -156,7 +156,7 @@ The worker accepts plain strings as takeaway bullet text. If a field exceeds its
 
 Invalid summary JSON, timeouts, connection errors, HTTP 429, and 5xx responses get up to 3 LLM attempts per video. The worker retries silently using the cached transcript. The backoff starts at `TLDW_POLL_BASE_SECONDS` and doubles up to `TLDW_POLL_CAP_SECONDS`. Retries use no YouTube download budget. Other API errors and failed transcript read checks are permanent.
 
-A permanent error, or a transient error on the third attempt, posts a short notice with the title, channel, URL, and `⚠️ Summary failed: <ErrorType>: <message>`. The notice never includes transcript text. The video is then marked done with detail `llm_error`.
+A permanent error, or a transient error on the third attempt, produces one failure notice. With `TLDW_DISCORD_ALERT_USER_ID` set, the worker queues a single analysis alert that mentions the user. If Discord is unavailable, the worker retries alert delivery without repeating analysis. Otherwise, when alerts are disabled, the worker posts a plain `⚠️ Summary failed` notice. The video is marked done with detail `llm_error` once the alert is queued or the plain notice is sent.
 
 #### OpenCode takeaways
 

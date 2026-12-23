@@ -13,12 +13,12 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import httpx2
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from tldw import prompts
 from tldw.config import Settings
 from tldw.llm import SHARED_INSTRUCTIONS, cap_bullets, format_layout, limit_transcript
-from tldw.outputs import Layout
+from tldw.outputs import Layout, TakeawaysSection
 
 AGENT = "tldw-transcript"
 # OpenCode stores the selected model separately from the primary agent.
@@ -28,7 +28,12 @@ POLL_SECONDS = 2
 SESSION_PATH = "/api/session"
 FILE_WRITE_PATH = "/api/experimental/fs/write"
 TRANSCRIPT_LINE_WIDTH = 240
+_REPLY = TypeAdapter(dict[str, Any])
 logger = logging.getLogger(__name__)
+
+
+class InvalidOpenCodeReply(ValueError):
+    """The completed analysis did not match the requested output schema."""
 
 
 class OpenCodeUnavailableError(Exception):
@@ -109,6 +114,40 @@ async def _read_reply(
     if not read_transcript:
         raise ValueError("OpenCode did not complete a transcript read")
     return "\n".join(part["text"] for part in reply["content"] if part["type"] == "text")
+
+
+def _validate_reply(reply: str, layout: Layout) -> BaseModel:
+    """Normalize takeaway bullets and repair minor text overflows before delivery."""
+    data = _REPLY.validate_json(reply)
+    for section in layout.sections:
+        items = data.get(section.id)
+        if not isinstance(section, TakeawaysSection) or not isinstance(items, list):
+            continue
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("bullets"), list):
+                item["bullets"] = [
+                    {"text": bullet} if isinstance(bullet, str) else bullet
+                    for bullet in item["bullets"]
+                ]
+    try:
+        return layout.response_model.model_validate(data)
+    except ValidationError as exc:
+        # Use the selected schema's limits. Only repair a reply if every error
+        # is a slight overflow with a word boundary within 10% of the limit.
+        for error in exc.errors():
+            if error["type"] != "string_too_long":
+                raise
+            limit = error.get("ctx", {})["max_length"]
+            text = error["input"]
+            prefix = text[:limit].rpartition(" ")[0].rstrip()
+            if len(text) > limit + limit // 10 or len(prefix) < limit - limit // 10:
+                raise
+            *path, field = error["loc"]
+            parent: Any = data
+            for key in path:
+                parent = parent[key]
+            parent[field] = prefix + "…"
+    return layout.response_model.model_validate(data)
 
 
 class OpenCodeAnalyzer:
@@ -220,10 +259,26 @@ class OpenCodeAnalyzer:
                 raise
 
         try:
-            response = self._layout.response_model.model_validate_json(reply)
-        except ValidationError:
+            response = _validate_reply(reply, self._layout)
+        except ValidationError as exc:
+            details = []
+            for error in exc.errors(include_url=False)[:5]:
+                location = error["loc"]
+                if error["type"] == "extra_forbidden":
+                    # The last segment is an untrusted key from the reply.
+                    location = location[:-1]
+                path = ".".join(map(str, location)) or "<root>"
+                detail = f"{path} {error['type']}"
+                if error["type"] == "string_too_long":
+                    limit = error.get("ctx", {})["max_length"]
+                    detail += f" length={len(error['input'])} limit={limit}"
+                details.append(detail)
+            logger.warning(
+                "Invalid OpenCode reply: video=%s errors=%d: %s",
+                video_id, exc.error_count(), "; ".join(details),
+            )
             # The worker can include the exception in a Discord failure notice.
-            raise ValueError("OpenCode returned invalid takeaway JSON") from None
+            raise InvalidOpenCodeReply("OpenCode returned invalid takeaway JSON") from None
         return cap_bullets(
             response, settings.takeaway_max_bullets, layout=self._layout
         )

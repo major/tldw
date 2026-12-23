@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from helpers import (
 from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.llm import Takeaways
-from tldw.opencode import OpenCodeUnavailableError
+from tldw.opencode import InvalidOpenCodeReply, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore
 from tldw.worker import DEFAULT_MAX_LLM_ATTEMPTS, _process_record_audio
 
@@ -288,8 +289,9 @@ def _alert_count(path: Path, video_id: str) -> int:
     [
         TimeoutError(),
         OpenCodeUnavailableError("OpenCode returned HTTP 503"),
+        InvalidOpenCodeReply("OpenCode returned invalid takeaway JSON"),
     ],
-    ids=["builtin_timeout", "opencode_unavailable"],
+    ids=["builtin_timeout", "opencode_unavailable", "invalid_json"],
 )
 @pytest.mark.parametrize("prior_attempts", [0, 1], ids=["first", "second"])
 async def test_transient_llm_failure_reschedules_without_posting(
@@ -336,6 +338,37 @@ async def test_transient_llm_failure_reschedules_without_posting(
     assert _alert_count(tmp_path / "queue.sqlite3", _VIDEO_ID) == 0
 
 
+@pytest.mark.parametrize("failure", [
+    "UPDATE OF terminal_state ON videos",
+    "INSERT ON failure_alerts WHEN NEW.stage = 'analysis'",
+])
+async def test_analysis_alert_and_terminal_state_roll_back_together(
+    queue_store: QueueStore, tmp_path: Path, failure: str
+) -> None:
+    """An interrupted final write leaves neither a stale alert nor a lost job."""
+    settings = make_settings(tmp_path, discord_alert_user_id=_ALERT_USER)
+    now = 1000.0
+    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
+    db = tmp_path / "queue.sqlite3"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            f"CREATE TRIGGER interrupt BEFORE {failure} "
+            "BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+        )
+    await _run(
+        queue_store, tmp_path, settings=settings, now=now,
+        analyze=FakeAnalyze(raises=ValueError("permanent failure")),
+        sender=CountingSend(), embeds_sender=CountingSendEmbeds(),
+    )
+    row = read_queue_row(db, _VIDEO_ID)
+    assert row["terminal_state"] is None
+    assert row["next_attempt_at"] > now
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM failure_alerts WHERE stage = 'analysis'"
+        ).fetchone() is None
+
+
 async def test_llm_attempts_at_cap_skips_analysis_and_posts_notice(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:
@@ -379,10 +412,11 @@ async def test_llm_attempts_at_cap_skips_analysis_and_posts_notice(
     assert row["detail"] == "llm_error"
 
 
+@pytest.mark.parametrize("exc", [TimeoutError(), InvalidOpenCodeReply()])
 async def test_final_transient_llm_failure_posts_error_notice_only(
-    queue_store: QueueStore, tmp_path: Path
+    queue_store: QueueStore, tmp_path: Path, exc: Exception
 ) -> None:
-    """A timeout on the third attempt posts an error notice with no transcript text."""
+    """A third transient failure posts one notice with no transcript text."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -395,7 +429,7 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     queue_store.mark_llm_attempt(_VIDEO_ID)
     sender = CountingSend()
     embeds_sender = CountingSendEmbeds()
-    analyzer = FakeAnalyze(raises=TimeoutError())
+    analyzer = FakeAnalyze(raises=exc)
 
     # Act
     await _run(
@@ -411,8 +445,7 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     # Assert
     assert sender.calls == 1
     assert embeds_sender.calls == 0
-    # TimeoutError() has an empty message, so the notice shows only the type name.
-    assert sender.contents[0].count("⚠️ Summary failed: TimeoutError") == 1
+    assert sender.contents[0].count(f"⚠️ Summary failed: {type(exc).__name__}") == 1
     assert "Hello transcript" not in sender.contents[0]
     row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
     assert row["terminal_state"] == "DONE"
@@ -424,13 +457,13 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     ("exc", "expected"),
     [
         (
-            ValueError("OpenCode returned invalid takeaway JSON"),
-            "⚠️ Summary failed: ValueError: OpenCode returned invalid takeaway JSON",
+            ValueError("OpenCode did not complete a transcript read"),
+            "⚠️ Summary failed: ValueError: OpenCode did not complete a transcript read",
         ),
         (_validation_error(), "⚠️ Summary failed: ValidationError"),
         (RuntimeError("weird"), "⚠️ Summary failed: RuntimeError: weird"),
     ],
-    ids=["invalid_json", "validation", "catch_all"],
+    ids=["missing_read", "validation", "catch_all"],
 )
 async def test_permanent_llm_failure_posts_error_notice_immediately(
     queue_store: QueueStore, tmp_path: Path, exc: BaseException, expected: str

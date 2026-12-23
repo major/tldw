@@ -11,12 +11,14 @@ from pydantic import BaseModel, ValidationError
 from helpers import make_takeaways
 from tldw.config import Settings
 from tldw.opencode import (
+    InvalidOpenCodeReply,
     OpenCodeAnalyzer,
     OpenCodeUnavailableError,
     TRANSCRIPT_LINE_WIDTH,
     _transcript_file,
 )
 from tldw.outputs import Layout
+from tldw.prompts import default_layout
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
@@ -313,7 +315,7 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
             ("POST", "/api/experimental/fs/write"),
         ]
     elif outcome == "invalid_json":
-        with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        with pytest.raises(InvalidOpenCodeReply, match="invalid takeaway JSON"):
             await analyze("0123456789cut", "test_video", "Example title")
     elif outcome in ("wrong_file", "no_read"):
         with pytest.raises(ValueError, match="transcript read"):
@@ -367,6 +369,7 @@ async def test_opencode_custom_layout_prompt_validation_and_cap(
     assert "Add a short note when useful." in prompt
     assert "List supporting details." in prompt
     assert "Rank the takeaways most important first." in prompt
+    assert '"bullets": [{"text": "Supporting detail"}]' in prompt
     assert '"verdict"' in prompt
     assert '"details"' in prompt
     assert '"notes"' in prompt
@@ -381,6 +384,60 @@ async def test_opencode_custom_layout_prompt_validation_and_cap(
     assert [len(item["bullets"]) for item in dumped["items"]] == [1, 1]
 
 
+async def test_opencode_wraps_string_bullets_without_losing_timestamps(monkeypatch):
+    """Recover plain takeaway bullets before applying the per-item cap."""
+    result, _ = await _analyze_with_layout(monkeypatch, _custom_layout(), {
+        "verdict": "Wait.",
+        "items": [
+            {"title": "First", "summary": "One", "bullets": ["Price rose", "Extra"]},
+            {"title": "Second", "summary": "Two", "bullets": [
+                {"text": "Volume fell", "timestamp_seconds": 42}, "Extra",
+            ]},
+        ],
+    })
+
+    first, second = result.model_dump()["items"]
+    assert first["bullets"] == [{"text": "Price rose", "timestamp_seconds": None}]
+    assert second["bullets"] == [{"text": "Volume fell", "timestamp_seconds": 42}]
+
+
+async def test_opencode_shortens_small_overflows_at_word_boundaries(monkeypatch):
+    """A 155-character watch item and a long nested bullet still yield a summary."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = ["Risk " * 29 + "increases.", "x" * 150]
+    reply["items"][0]["bullets"] = ["Risk " * 39 + "increases."]
+
+    result, _ = await _analyze_with_layout(monkeypatch, default_layout(), reply)
+
+    parsed = result.model_dump()
+    assert parsed["watch"] == ["Risk " * 28 + "Risk…", "x" * 150]
+    assert parsed["items"][0]["bullets"][0]["text"] == "Risk " * 38 + "Risk…"
+
+
+@pytest.mark.parametrize("text", ["x" * 151, "Risk " * 34, "Small " + "x" * 150])
+async def test_opencode_rejects_excessive_or_unbreakable_overflow(monkeypatch, text):
+    """Avoid discarding a large part of a sentence to fit a field."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = [text]
+    with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        await _analyze_with_layout(monkeypatch, default_layout(), reply)
+
+
+async def test_opencode_logs_validation_metadata_without_reply_content(monkeypatch, caplog):
+    """Identify bad fields without exposing generated keys or values."""
+    reply = make_takeaways().model_dump()
+    reply["watch"] = ["private" * 25]
+    reply["items"][0]["bullets"] = [{"text": 42, "secret_key": "private"}]
+    with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        await _analyze_with_layout(monkeypatch, default_layout(), reply)
+
+    assert "video=custom_video" in caplog.text
+    assert "watch.0 string_too_long length=175 limit=150" in caplog.text
+    assert "items.0.bullets.0.text string_type" in caplog.text
+    assert "private" not in caplog.text
+    assert "secret_key" not in caplog.text
+
+
 async def test_opencode_rejects_invalid_custom_layout_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -388,7 +445,7 @@ async def test_opencode_rejects_invalid_custom_layout_reply(
     layout = _custom_layout()
     sentinel = "sentinel invalid reply"
 
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(InvalidOpenCodeReply) as exc:
         await _analyze_with_layout(monkeypatch, layout, {"notes": sentinel})
 
     assert str(exc.value) == "OpenCode returned invalid takeaway JSON"

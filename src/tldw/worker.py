@@ -59,7 +59,7 @@ from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
 from tldw.outputs import Layout
 from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
-from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
+from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
@@ -876,8 +876,8 @@ async def _llm_and_send_stage(
 
     A transient LLM failure reschedules without posting or alerting until
     ``DEFAULT_MAX_LLM_ATTEMPTS`` calls have run. A permanent failure, or a
-    transient one on the final call, posts an error notice that never includes
-    transcript text, then marks the record DONE with ``llm_error``. A record that
+    transient one on the final call, queues an alert or posts a plain notice,
+    then marks the record DONE with ``llm_error``. A record that
     already used every attempt skips the LLM and gets the same notice. An empty
     transcript or a missing analyzer sends the plain digest. A send failure
     reschedules without bumping attempts.
@@ -902,23 +902,16 @@ async def _llm_and_send_stage(
         store.mark_terminal(record.video_id, TerminalState.DONE, detail=detail)
 
     async def _send_llm_error(line: str) -> None:
-        """Post a one-line error notice, record the failure, then mark DONE.
-
-        ``line`` comes from ``_llm_error_line`` or the attempts-used-up message,
-        so the notice never carries transcript text.
-        """
-        message = format_message(record.title, record.channel_name, record.url, [line])
-        await send(client, settings.discord_webhook_url, message)
-        record_failure(
-            settings,
-            store,
-            record,
-            "analysis",
-            "Analysis failed; posted an error notice.",
-            False,
-            now,
+        """Finalize the video with one queued alert or a plain notice."""
+        alert = None
+        if settings.discord_alert_user_id:
+            alert = ("analysis", "Summary generation failed.")
+        else:
+            message = format_message(record.title, record.channel_name, record.url, [line])
+            await send(client, settings.discord_webhook_url, message)
+        store.mark_terminal(
+            record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert
         )
-        store.mark_terminal(record.video_id, TerminalState.DONE, detail="llm_error")
 
     try:
         if not text.strip():
@@ -952,7 +945,7 @@ async def _llm_and_send_stage(
             _llm_t0 = time.monotonic()
             try:
                 response = await analyze(text, record.video_id, record.title)
-            except (TimeoutError, OpenCodeUnavailableError) as exc:
+            except (TimeoutError, OpenCodeUnavailableError, InvalidOpenCodeReply) as exc:
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
                         "LLM call failed for %s with %s; attempt %d of %d, retrying",

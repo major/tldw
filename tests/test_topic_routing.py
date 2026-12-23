@@ -641,10 +641,10 @@ async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
     store.close()
 
 
-async def test_only_disabled_route_drains_error_notice_and_terminal_alert(
+async def test_only_disabled_route_retries_one_terminal_analysis_alert(
     tmp_path: Path, topic_file: Path
 ) -> None:
-    """Retained disabled routes deliver cached error notices and terminal alerts."""
+    """A failed webhook retries the queued alert without a second plain notice."""
     # Arrange
     doc = json.loads(topic_file.read_text())
     doc["topics"] = {"default": doc["topics"]["default"]}
@@ -670,10 +670,10 @@ async def test_only_disabled_route_drains_error_notice_and_terminal_alert(
     def respond(request: httpx2.Request) -> httpx2.Response:
         """Capture Discord calls without network access."""
         requests.append((str(request.url), json.loads(request.content)))
-        return httpx2.Response(204)
+        return httpx2.Response(503 if len(requests) == 2 else 204)
 
     async def fail_analysis(_text: str, _video: str, _title: str):
-        """Force a permanent failure that posts the error notice."""
+        """Force a permanent failure with private exception text."""
         raise RuntimeError("model unavailable")
 
     async def stop(_delay: float) -> None:
@@ -691,18 +691,23 @@ async def test_only_disabled_route_drains_error_notice_and_terminal_alert(
                 analyze=fail_analysis,
                 sleep=stop,
             )
+        assert len(requests) == 1
+        assert "Stage: download" in requests[0][1]["content"]
+        assert store.counts()["DONE"] == 1
+        assert not await alerts.flush_failure_alert(settings, store, client, registry=registry)
+        assert store.next_failure_alert() is not None
+        assert await alerts.flush_failure_alert(settings, store, client, registry=registry)
 
     # Assert
-    assert len(requests) == 2
+    assert len(requests) == 3
     assert all(url.startswith("https://example.test/one?") for url, _ in requests)
-    assert "content" in requests[0][1] and "content" in requests[1][1]
-    contents = [body["content"] for _, body in requests]
-    assert any("Summary failed" in content for content in contents)
-    assert all("some transcript" not in content for content in contents)
-    assert store.counts()["DONE"] == 1
-    assert (
-        store.next_failure_alert(topic_ids=["default"]) is not None
-    )  # analysis alert remains
+    assert requests[1] == requests[2]
+    content = requests[2][1]["content"]
+    assert content.startswith(f"<@{settings.discord_alert_user_id}>")
+    assert "Stage: analysis" in content
+    assert "No summary was generated; no automatic retry." in content
+    assert "some transcript" not in content and "model unavailable" not in content
+    assert store.next_failure_alert() is None
     store.close()
 
 

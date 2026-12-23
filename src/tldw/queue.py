@@ -548,20 +548,25 @@ class QueueStore:
         state: TerminalState,
         *,
         detail: str | None = None,
+        failure_alert: tuple[str, str] | None = None,
     ) -> None:
         """Stamp ``state`` on a record so next_due stops returning it.
 
         This never clears an existing terminal state: once a video is resolved
         it stays resolved. Calling twice with the same state is a no-op on the
         second call because the WHERE clause no longer matches.
+        An optional (stage, reason) alert commits with the state transition.
         """
         self._ensure_open()
-        self._conn.execute(
-            "UPDATE videos SET terminal_state = ?, detail = ? "
-            "WHERE video_id = ? AND terminal_state IS NULL",
-            (state.value, detail, video_id),
-        )
-        self._conn.commit()
+        with self._conn:
+            updated = self._conn.execute(
+                "UPDATE videos SET terminal_state = ?, detail = ? "
+                "WHERE video_id = ? AND terminal_state IS NULL",
+                (state.value, detail, video_id),
+            )
+            if updated.rowcount and failure_alert is not None:
+                stage, reason = failure_alert
+                self._insert_failure_alert(video_id, stage, reason, False, time.time())
 
     def enqueue_failure_alert(
         self,
@@ -574,12 +579,20 @@ class QueueStore:
     ) -> None:
         """Persist the first failure for a video and stage."""
         self._ensure_open()
+        with self._conn:
+            self._insert_failure_alert(
+                video_id, stage, reason, retrying, time.time() if now is None else now
+            )
+
+    def _insert_failure_alert(
+        self, video_id: str, stage: str, reason: str, retrying: bool, now: float
+    ) -> None:
+        """Insert the alert within the caller's transaction."""
         self._conn.execute(
             "INSERT OR IGNORE INTO failure_alerts "
             "(video_id, stage, reason, retrying, created_at) VALUES (?, ?, ?, ?, ?)",
-            (video_id, stage, reason, retrying, time.time() if now is None else now),
+            (video_id, stage, reason, retrying, now),
         )
-        self._conn.commit()
 
     def next_failure_alert(
         self, *, topic_ids: Collection[str] | None = None

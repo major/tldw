@@ -72,6 +72,7 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_AUDIO_DIR` | No | `audio` | Directory for raw audio downloads and compressed artifacts. May be ephemeral: the worker re-downloads on crash before the transcript is cached |
 | `TLDW_AUDIO_FORMAT` | No | `webm` | Output container for ffmpeg. Must be in OpenAI's accepted set: `mp3`, `mp4`, `mpeg`, `mpga`, `m4a`, `wav`, or `webm`. Use `webm` for the smallest files (Opus codec) |
 | `TLDW_AUDIO_BITRATE` | No | `32k` | Target bitrate for ffmpeg Opus encoding. `32k` is enough for speech and keeps a 1-hour video under 15 MB, well under OpenAI's 25 MB upload limit |
+| `TLDW_DOWNLOAD_TIMEOUT_SECONDS` | No | `600` | Total seconds allowed for one yt-dlp attempt, including extraction and retries |
 | `TLDW_FFMPEG_TIMEOUT_SECONDS` | No | `900` | Per-call ffmpeg timeout, in seconds |
 | `TLDW_TRANSCRIBE_MODEL` | No | `gpt-transcribe` | OpenAI speech-to-text model. `gpt-transcribe` is the current recommended model; the `gpt-4o-transcribe` family is deprecated and shuts down 2027-02-26 |
 | `TLDW_TRANSCRIBE_LANGS` | No | `["en"]` | JSON list of ISO-639-1 language hints to pass to the transcription API |
@@ -96,6 +97,14 @@ Delivery is at least once, so a crash after Discord accepts an alert can rarely 
 ### Persistent storage
 
 `TLDW_QUEUE_FILE` (and its parent directory) and `TLDW_TRANSCRIPT_DIR` must live on persistent storage: a named volume in compose, a PersistentVolumeClaim in Kubernetes. An `emptyDir` or a container-local path loses the queue when the pod is rescheduled. Because the PubSubHubbub hub does not redeliver a notification after a 200 response, a lost queue means those videos are silently dropped.
+
+### Download deadlines and shutdown
+
+yt-dlp uses a 30-second socket timeout and up to three download retries. `TLDW_DOWNLOAD_TIMEOUT_SECONDS` limits the whole attempt, not each request. The separate ffmpeg compression step has its own timeout.
+
+On timeout, the worker discards partial media, records `download_timeout` and moves on to other due videos. The video retries from the time of failure with exponential backoff (`TLDW_POLL_BASE_SECONDS` up to `TLDW_POLL_CAP_SECONDS`). A timeout alone does not pause other downloads.
+
+On either timeout or shutdown, the worker sends `SIGTERM` to the download process group, allows up to three seconds for cleanup, then sends `SIGKILL` if necessary and waits for the child to exit. Kubernetes allows 30 seconds for the whole pod to shut down; it need not wait for the full download deadline.
 
 ### YouTube download pauses
 
@@ -396,6 +405,8 @@ src/tldw/
   __main__.py       # python -m tldw entry
   app.py            # FastAPI factory, GET verify, POST notify, lifespan, renewal loop
   audio.py          # yt-dlp audio-only download + ffmpeg compress
+  download_runner.py # single-attempt yt-dlp child process
+  downloader.py     # download deadlines and process-group cleanup
   cli.py            # CLI entry point that hands the app to uvicorn
   config.py         # Settings (pydantic-settings) + resolve_channel_ids()
   feed.py           # parse_atom(body) -> list[VideoEntry]

@@ -87,4 +87,6 @@ ENV PATH="/opt/app-root/src/.venv/bin:${PATH}"
 EXPOSE 8000
 
 USER 1000:1000
+# Offline smoke check: the installed runner rejects empty input with status 2.
+RUN python -m tldw.download_runner </dev/null; test "$?" -eq 2
 ENTRYPOINT ["/opt/app-root/src/.venv/bin/tldw"]

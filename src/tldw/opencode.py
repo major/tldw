@@ -32,6 +32,10 @@ _REPLY = TypeAdapter(dict[str, Any])
 logger = logging.getLogger(__name__)
 
 
+class InvalidOpenCodeReply(ValueError):
+    """The completed analysis did not match the requested output schema."""
+
+
 class OpenCodeUnavailableError(Exception):
     """An OpenCode analysis failure that the worker can retry."""
 
@@ -274,7 +278,7 @@ class OpenCodeAnalyzer:
                 video_id, exc.error_count(), "; ".join(details),
             )
             # The worker can include the exception in a Discord failure notice.
-            raise ValueError("OpenCode returned invalid takeaway JSON") from None
+            raise InvalidOpenCodeReply("OpenCode returned invalid takeaway JSON") from None
         return cap_bullets(
             response, settings.takeaway_max_bullets, layout=self._layout
         )

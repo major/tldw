@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 from helpers import make_takeaways
 from tldw.config import Settings
 from tldw.opencode import (
+    InvalidOpenCodeReply,
     OpenCodeAnalyzer,
     OpenCodeUnavailableError,
     TRANSCRIPT_LINE_WIDTH,
@@ -314,7 +315,7 @@ async def test_worker_opencode_analysis(monkeypatch, outcome):
             ("POST", "/api/experimental/fs/write"),
         ]
     elif outcome == "invalid_json":
-        with pytest.raises(ValueError, match="invalid takeaway JSON"):
+        with pytest.raises(InvalidOpenCodeReply, match="invalid takeaway JSON"):
             await analyze("0123456789cut", "test_video", "Example title")
     elif outcome in ("wrong_file", "no_read"):
         with pytest.raises(ValueError, match="transcript read"):
@@ -444,7 +445,7 @@ async def test_opencode_rejects_invalid_custom_layout_reply(
     layout = _custom_layout()
     sentinel = "sentinel invalid reply"
 
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(InvalidOpenCodeReply) as exc:
         await _analyze_with_layout(monkeypatch, layout, {"notes": sentinel})
 
     assert str(exc.value) == "OpenCode returned invalid takeaway JSON"

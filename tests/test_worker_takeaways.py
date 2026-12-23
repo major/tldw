@@ -28,7 +28,7 @@ from helpers import (
 from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.llm import Takeaways
-from tldw.opencode import OpenCodeUnavailableError
+from tldw.opencode import InvalidOpenCodeReply, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore
 from tldw.worker import DEFAULT_MAX_LLM_ATTEMPTS, _process_record_audio
 
@@ -288,8 +288,9 @@ def _alert_count(path: Path, video_id: str) -> int:
     [
         TimeoutError(),
         OpenCodeUnavailableError("OpenCode returned HTTP 503"),
+        InvalidOpenCodeReply("OpenCode returned invalid takeaway JSON"),
     ],
-    ids=["builtin_timeout", "opencode_unavailable"],
+    ids=["builtin_timeout", "opencode_unavailable", "invalid_json"],
 )
 @pytest.mark.parametrize("prior_attempts", [0, 1], ids=["first", "second"])
 async def test_transient_llm_failure_reschedules_without_posting(
@@ -379,10 +380,11 @@ async def test_llm_attempts_at_cap_skips_analysis_and_posts_notice(
     assert row["detail"] == "llm_error"
 
 
+@pytest.mark.parametrize("exc", [TimeoutError(), InvalidOpenCodeReply()])
 async def test_final_transient_llm_failure_posts_error_notice_only(
-    queue_store: QueueStore, tmp_path: Path
+    queue_store: QueueStore, tmp_path: Path, exc: Exception
 ) -> None:
-    """A timeout on the third attempt posts an error notice with no transcript text."""
+    """A third transient failure posts one notice with no transcript text."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -395,7 +397,7 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     queue_store.mark_llm_attempt(_VIDEO_ID)
     sender = CountingSend()
     embeds_sender = CountingSendEmbeds()
-    analyzer = FakeAnalyze(raises=TimeoutError())
+    analyzer = FakeAnalyze(raises=exc)
 
     # Act
     await _run(
@@ -411,8 +413,7 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     # Assert
     assert sender.calls == 1
     assert embeds_sender.calls == 0
-    # TimeoutError() has an empty message, so the notice shows only the type name.
-    assert sender.contents[0].count("⚠️ Summary failed: TimeoutError") == 1
+    assert sender.contents[0].count(f"⚠️ Summary failed: {type(exc).__name__}") == 1
     assert "Hello transcript" not in sender.contents[0]
     row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
     assert row["terminal_state"] == "DONE"
@@ -424,13 +425,13 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     ("exc", "expected"),
     [
         (
-            ValueError("OpenCode returned invalid takeaway JSON"),
-            "⚠️ Summary failed: ValueError: OpenCode returned invalid takeaway JSON",
+            ValueError("OpenCode did not complete a transcript read"),
+            "⚠️ Summary failed: ValueError: OpenCode did not complete a transcript read",
         ),
         (_validation_error(), "⚠️ Summary failed: ValidationError"),
         (RuntimeError("weird"), "⚠️ Summary failed: RuntimeError: weird"),
     ],
-    ids=["invalid_json", "validation", "catch_all"],
+    ids=["missing_read", "validation", "catch_all"],
 )
 async def test_permanent_llm_failure_posts_error_notice_immediately(
     queue_store: QueueStore, tmp_path: Path, exc: BaseException, expected: str

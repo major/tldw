@@ -59,7 +59,7 @@ from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
 from tldw.outputs import Layout
 from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
-from tldw.opencode import OpenCodeAnalyzer, OpenCodeUnavailableError
+from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry
@@ -952,7 +952,7 @@ async def _llm_and_send_stage(
             _llm_t0 = time.monotonic()
             try:
                 response = await analyze(text, record.video_id, record.title)
-            except (TimeoutError, OpenCodeUnavailableError) as exc:
+            except (TimeoutError, OpenCodeUnavailableError, InvalidOpenCodeReply) as exc:
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
                         "LLM call failed for %s with %s; attempt %d of %d, retrying",

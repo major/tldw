@@ -47,10 +47,9 @@ from tldw.audio import (
     CompressError,
     DownloadResult,
     ProbeState,
-    build_audio_ydl_opts,
 )
 from tldw.audio import compress_audio as audio_compress
-from tldw.audio import download_audio as audio_download
+from tldw.downloader import download_audio as audio_download
 from tldw.alerts import flush_failure_alert, record_failure
 from tldw.backoff import backoff_delay
 from tldw.circuit import access_failure, blocked
@@ -88,7 +87,7 @@ SendFn = Callable[..., Awaitable[None]]
 SendEmbedsFn = Callable[..., Awaitable[None]]
 AnalyzeFn = Callable[[str, str, str], Awaitable[BaseModel]]
 """Signature: (rendered_transcript, video_id, title) -> BaseModel."""
-DownloadAudioFn = Callable[..., DownloadResult]
+DownloadAudioFn = Callable[..., Awaitable[DownloadResult]]
 """Signature mirrors the real download; the real call is kwarg-only, tests inject the same shape."""
 CompressAudioFn = Callable[..., Path]
 """Signature mirrors the real compress; the real call is kwarg-only, tests inject the same shape."""
@@ -360,7 +359,7 @@ async def _process_record_audio(
       1. Enforce the retry window (48 hours by default).
       2. If transcript_path is set, read it and skip to LLM/send.
       3. If audio_path is set, skip download+compress and go to transcribe.
-      4. Otherwise: mark_attempt(now), download_audio (to_thread).
+      4. Otherwise: mark_attempt(now), then await the supervised download.
          - Shared access failures pause downloads; isolated 403s retry locally.
          - UNAVAILABLE give-up
          - NOT_READY backoff
@@ -516,20 +515,16 @@ async def _download_stage(
     if blocked(store, now):
         return None
     store.mark_attempt(record.video_id, now=now)
-    opts = build_audio_ydl_opts(
-        settings.audio_dir,
-        cookies_file=settings.ytdlp_cookies_file,
-        include_live=settings.include_live,
-    )
     try:
-        result = await asyncio.to_thread(
-            download_audio,
+        result = await download_audio(
             record.url,
-            opts=opts,
-            ydl_class=None,
             dest_dir=settings.audio_dir,
+            cookies_file=settings.ytdlp_cookies_file,
+            include_live=settings.include_live,
+            timeout_s=settings.download_timeout_seconds,
         )
     except Exception:
+        now = time.time()
         logger.exception("audio download raised for %s", record.video_id)
         record_failure(
             settings, store, record, "download", "Audio download failed.", True, now
@@ -625,7 +620,13 @@ async def _download_stage(
         logger.info("live event skipped: video=%s", record.video_id)
         return None
 
-    # NOT_READY: the audio is not available yet. Back off and reset the streak.
+    # A local deadline is not evidence of a shared YouTube outage.
+    if result.state is ProbeState.TIMEOUT:
+        now = time.time()
+        logger.warning("Audio download timed out: video=%s", record.video_id)
+        record_failure(
+            settings, store, record, "download", "Audio download timed out.", True, now
+        )
     delay = backoff_delay(
         record.attempts + 1,
         base=settings.poll_base_seconds,
@@ -636,6 +637,7 @@ async def _download_stage(
         record.video_id,
         next_attempt_at=now + delay,
         rate_limit_streak=0,
+        detail="download_timeout" if result.state is ProbeState.TIMEOUT else None,
     )
     return None
 

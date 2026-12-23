@@ -369,6 +369,7 @@ def test_audio_settings_defaults(settings_kwargs: Callable[..., dict[str, Any]])
     assert settings.audio_dir == Path("audio")
     assert settings.audio_format == "webm"
     assert settings.audio_bitrate == "32k"
+    assert settings.download_timeout_seconds == 600.0
     assert settings.ffmpeg_timeout_seconds == 900.0
     assert settings.transcribe_model == "gpt-transcribe"
     assert settings.transcribe_keywords == []
@@ -385,6 +386,7 @@ def test_audio_settings_read_from_env(
     monkeypatch.setenv("TLDW_AUDIO_DIR", "/var/cache/audio")
     monkeypatch.setenv("TLDW_AUDIO_FORMAT", "m4a")
     monkeypatch.setenv("TLDW_AUDIO_BITRATE", "48k")
+    monkeypatch.setenv("TLDW_DOWNLOAD_TIMEOUT_SECONDS", "120")
     monkeypatch.setenv("TLDW_FFMPEG_TIMEOUT_SECONDS", "300")
     monkeypatch.setenv("TLDW_TRANSCRIBE_MODEL", "gpt-transcribe")
     monkeypatch.setenv("TLDW_TRANSCRIBE_KEYWORDS", '["officer","DUI"]')
@@ -398,6 +400,7 @@ def test_audio_settings_read_from_env(
     assert settings.audio_dir == Path("/var/cache/audio")
     assert settings.audio_format == "m4a"
     assert settings.audio_bitrate == "48k"
+    assert settings.download_timeout_seconds == 120.0
     assert settings.ffmpeg_timeout_seconds == 300.0
     assert settings.transcribe_model == "gpt-transcribe"
     assert settings.transcribe_keywords == ["officer", "DUI"]
@@ -449,6 +452,14 @@ def test_audio_download_delay_rejects_negative(
     # Act / Assert
     with pytest.raises(ValidationError, match="audio_download_delay_seconds"):
         Settings(**settings_kwargs(audio_download_delay_seconds=-1.0))
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_download_deadline_requires_finite_positive_seconds(
+    settings_kwargs: Callable[..., dict[str, Any]], value: float,
+) -> None:
+    with pytest.raises(ValidationError, match="download_timeout_seconds"):
+        Settings(**settings_kwargs(download_timeout_seconds=value))
 
 
 def test_ffmpeg_timeout_rejects_zero(

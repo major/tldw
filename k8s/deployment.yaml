@@ -34,6 +34,8 @@ spec:
         tldw.mhtx.net/git-sha: "{{ .git_sha }}"
         tldw.mhtx.net/build-time: "{{ .build_time }}"
     spec:
+      # Allow the worker to terminate and reap the download group on shutdown.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: tldw
           image: ghcr.io/example/tldw:{{ .image_tag }}
@@ -83,6 +85,8 @@ spec:
               value: "1800"
             - name: TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS
               value: "21600"
+            - name: TLDW_DOWNLOAD_TIMEOUT_SECONDS
+              value: "600"
             - name: TLDW_TRANSCRIPT_LINES
               value: "10"
           volumeMounts:

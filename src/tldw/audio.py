@@ -10,9 +10,8 @@ mono Opus file the speech-to-text backend can consume:
 2. ``compress_audio`` runs one ffmpeg pass that downmixes to mono 16 kHz Opus,
    which is the shape the transcription service wants.
 
-Both functions are blocking. The worker calls them through
-``asyncio.to_thread(...)`` so the event loop keeps serving requests while
-yt-dlp waits on the network or ffmpeg grinds on the CPU.
+The worker runs downloads in a dedicated child process and compression in
+a thread so neither blocks the event loop.
 
 The download result uses the ``ProbeState`` enum this module owns so the worker
 state machine does not need a second vocabulary for the same outcomes.
@@ -104,6 +103,7 @@ class ProbeState(StrEnum):
     """
 
     READY = "READY"  # media file written
+    TIMEOUT = "TIMEOUT"  # total download deadline expired
     NOT_READY = "NOT_READY"  # no media; either pending or never (worker decides)
     UNAVAILABLE = "UNAVAILABLE"  # permanent download failure
     RATE_LIMITED = "RATE_LIMITED"  # HTTP 429; transient
@@ -261,7 +261,7 @@ def download_audio(
     ydl_class: Callable[..., YoutubeDLProtocol] | None = None,
     dest_dir: Path,
 ) -> DownloadResult:
-    """Blocking audio-only download. Call via ``asyncio.to_thread()``.
+    """Blocking audio-only download for the child process.
 
     Uses ``ydl_class`` if given, else ``yt_dlp.YoutubeDL``. ``extract_info``
     runs with ``download=True`` so yt-dlp fetches the chosen audio stream and

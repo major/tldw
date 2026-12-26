@@ -179,7 +179,10 @@ class FakeCompress:
 
 
 class FakeTranscribe:
-    """Transcribe fake that returns canned transcripts in order."""
+    """Return canned transcripts or raise the adapter's normalized TranscribeError.
+
+    Tests may also inject an unexpected exception to exercise the retry fallback.
+    """
 
     def __init__(
         self,
@@ -911,7 +914,7 @@ async def test_process_record_audio_compress_error_does_not_set_audio_path(
 # ---------------------------------------------------------------------------
 
 
-async def test_process_record_audio_4xx_api_error_marks_give_up_audio(
+async def test_process_record_permanent_transcription_error_marks_give_up_audio(
     queue_store: QueueStore, tmp_path: Path
 ) -> None:
     """A permanent 4xx transcription error marks GIVE_UP_AUDIO."""
@@ -927,7 +930,7 @@ async def test_process_record_audio_4xx_api_error_marks_give_up_audio(
     download = FakeDownload(
         [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
     )
-    transcribe = FakeTranscribe(raises=TranscribeError("bad audio", status_code=400))
+    transcribe = FakeTranscribe(raises=TranscribeError(status_code=400))
 
     # Act
     await _run_audio(
@@ -946,10 +949,23 @@ async def test_process_record_audio_4xx_api_error_marks_give_up_audio(
     assert queue_store.counts() == {"pending": 0, "GIVE_UP_AUDIO": 1}
 
 
-async def test_process_record_audio_429_api_error_reschedules_with_audio_path_preserved(
-    queue_store: QueueStore, tmp_path: Path
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(TranscribeError(status_code=429), id="rate-limit"),
+        pytest.param(TranscribeError(status_code=503), id="server-error"),
+        pytest.param(TranscribeError(reason="connection_failed"), id="connection"),
+        pytest.param(TranscribeError(reason="timeout"), id="deadline"),
+        pytest.param(RuntimeError("unexpected-secret"), id="unexpected"),
+    ],
+)
+async def test_process_record_transcription_retry_preserves_audio_path(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    failure: Exception,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A 429 transcription error reschedules and keeps the compressed audio."""
+    """Retryable and unexpected transcription failures preserve the checkpoint."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -962,7 +978,7 @@ async def test_process_record_audio_429_api_error_reschedules_with_audio_path_pr
     download = FakeDownload(
         [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
     )
-    transcribe = FakeTranscribe(raises=TranscribeError("slow down", status_code=429))
+    transcribe = FakeTranscribe(raises=failure)
     compressed = settings.audio_dir / f"{_VIDEO_ID}.compressed.{settings.audio_format}"
     sender = CountingSend()
     embeds_sender = CountingSendEmbeds()
@@ -991,6 +1007,7 @@ async def test_process_record_audio_429_api_error_reschedules_with_audio_path_pr
     assert updated.attempts == 1
     assert compressed.exists()
     assert sender.calls == embeds_sender.calls == 0
+    assert "unexpected-secret" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

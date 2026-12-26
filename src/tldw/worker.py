@@ -13,7 +13,8 @@ checkpoints after a shutdown or crash.
 The queue caches the transcript path on the record. Once the ``.txt``
 transcript is on disk, later passes skip download, compress, and transcribe and
 go straight to the LLM and send. That means a Discord outage costs retries
-against Discord, never against the YouTube request budget.
+against Discord, never against the YouTube request budget. The transcription
+adapter classifies failures; this scheduler handles retries and terminal outcomes.
 
 Two terminal outcomes are not failures of the process. A video whose enqueue
 time is older than ``giveup_seconds`` (48 hours by default) is marked
@@ -34,9 +35,6 @@ from tempfile import TemporaryDirectory
 
 import httpx2
 from pydantic import BaseModel
-
-# Load the OpenAI client stack only when needed for transcription.
-lazy import openai
 
 from tldw.async_queue import AsyncQueueStore
 from tldw.audio import (
@@ -96,10 +94,14 @@ DownloadAudioFn = Callable[..., Awaitable[DownloadResult]]
 CompressAudioFn = Callable[..., Path]
 """Signature mirrors the real compress; the real call is kwarg-only, tests inject the same shape."""
 TranscribeFn = Callable[..., Awaitable[str]]
-"""Signature: (audio_path, **context) -> transcript text. The keyword
-context lets the caller pass ``title`` and ``channel_name`` so the
-transcription prompt can be built from the entry metadata. Tests inject
-fakes via the same shape."""
+"""Async callable: (audio_path, *, title, channel_name) -> transcript text.
+
+Injected implementations must translate expected failures, including provider
+errors and deadlines, to :class:`TranscribeError`. Its ``permanent`` flag
+controls retry eligibility and its ``detail`` is safe to show to operators.
+Unexpected exceptions are retried without including their text in logs;
+cancellation propagates to the scheduler.
+"""
 
 
 def _default_analyze_factory(
@@ -165,6 +167,7 @@ async def transcript_loop(
     fakes through the keyword arguments. The default ``sleep`` is
     ``asyncio.sleep``. Production analysis selects briefing instructions for
     each queued video. The other seams are resolved from settings at startup.
+    An injected ``transcribe`` must implement the :data:`TranscribeFn` contract.
     When supplied, ``wakeup`` lets an idle worker recheck SQLite early.
     """
     routes = resolve_saved_routes(registry, settings.discord_webhook_url)
@@ -530,7 +533,7 @@ async def _process_record_audio(
          - NOT_READY backoff
          - READY: compress_audio (to_thread); on CompressError, reschedule
          - On compress success, persist audio_path, then delete raw audio.
-      5. transcribe (await); on 4xx APIStatusError → GIVE_UP_AUDIO.
+      5. transcribe (await); a permanent TranscribeError marks GIVE_UP_AUDIO.
       6. Write and checkpoint the .txt transcript, then delete compressed audio.
       7. analyze (LLM); a transient failure reschedules without posting until
          DEFAULT_MAX_LLM_ATTEMPTS, and a permanent or final failure posts an
@@ -869,9 +872,9 @@ async def _transcribe_stage(
     """Transcribe the compressed audio and persist the .txt transcript.
 
     Returns the transcript text, or None when the record was resolved or
-    rescheduled. Permanent local errors and 4xx (except 429) mark GIVE_UP_AUDIO;
-    a 429, connection error, or timeout reschedules with backoff. On success the
-    transcript is written and checkpointed before compressed audio is removed.
+    rescheduled. A permanent adapter failure marks GIVE_UP_AUDIO; retryable
+    or unexpected failures reschedule with backoff. On success the transcript
+    is written and checkpointed before compressed audio is removed.
     """
     try:
         text = await transcribe(
@@ -880,104 +883,50 @@ async def _transcribe_stage(
             channel_name=record.channel_name,
         )
     except TranscribeError as exc:
-        status = exc.status_code
-        retrying = not (
-            exc.permanent
-            or (status is not None and 400 <= status < 500 and status != 429)
-        )
-        if exc.error_code in {"credit_balance_exhausted", "insufficient_quota"}:
-            reason = "OpenAI credits or quota exhausted; check billing."
-        else:
-            reason = (
-                f"Transcription failed (HTTP {status})."
-                if isinstance(status, int)
-                else "Transcription failed."
-            )
-            if exc.reason:
-                reason += f" {exc.reason}"
         logger.warning(
-            "transcription failed for %s: status=%s code=%s reason=%s",
+            "transcription failed for %s: status=%s code=%s detail=%s",
             record.video_id,
-            status,
+            exc.status_code,
             exc.error_code,
-            exc.reason,
+            exc.detail,
         )
-        if not retrying:
-            # Retrying cannot fix a permanent local or client error.
+        if exc.permanent:
             await _record_terminal_failure(
                 store,
                 settings,
                 record,
                 "transcription",
-                reason,
+                exc.detail,
                 TerminalState.GIVE_UP_AUDIO,
-                detail=reason,
+                detail=exc.detail,
                 now=now,
             )
             return None
-        # 429 and 5xx are transient; fall through to the backoff reschedule.
-        delay = backoff_delay(
-            record.attempts + 1,
-            base=settings.poll_base_seconds,
-            cap=settings.poll_cap_seconds,
-            jitter=0.0,
-        )
-        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
-        return None
-    except (
-        openai.RateLimitError,
-        openai.APIConnectionError,
-        asyncio.TimeoutError,
-    ) as exc:
-        # The production transcribe wraps APIStatusError, but a fake seam or a
-        # future direct call can still surface these; treat them as transient.
-        logger.warning(
-            "transcription retryable for %s: %s", record.video_id, type(exc).__name__
-        )
-        delay = backoff_delay(
-            record.attempts + 1,
-            base=settings.poll_base_seconds,
-            cap=settings.poll_cap_seconds,
-            jitter=0.0,
-        )
-        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
-        return None
-    except openai.APIError:
-        await _record_terminal_failure(
-            store,
-            settings,
-            record,
-            "transcription",
-            "Transcription API failed.",
-            TerminalState.GIVE_UP_AUDIO,
-            detail="Transcription API failed.",
-            now=now,
-        )
-        return None
     except Exception as exc:
         logger.warning(
             "transcription raised for %s: %s", record.video_id, type(exc).__name__
         )
-        delay = backoff_delay(
-            record.attempts + 1,
-            base=settings.poll_base_seconds,
-            cap=settings.poll_cap_seconds,
-            jitter=0.0,
+    else:
+        txt_path = settings.transcript_dir / f"{record.video_id}.txt"
+        txt_path.parent.mkdir(parents=True, exist_ok=True)
+        txt_path.write_text(text, encoding="utf-8")
+        await store.run(
+            QueueStore.reschedule,
+            record.video_id,
+            next_attempt_at=now + DEFAULT_RECORD_PACING,
+            transcript_path=str(txt_path),
         )
-        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
-        return None
+        _remove_audio(compressed)
+        return text
 
-    txt_path = settings.transcript_dir / f"{record.video_id}.txt"
-    txt_path.parent.mkdir(parents=True, exist_ok=True)
-    txt_path.write_text(text, encoding="utf-8")
-    await store.run(
-        QueueStore.reschedule,
-        record.video_id,
-        next_attempt_at=now + DEFAULT_RECORD_PACING,
-        transcript_path=str(txt_path),
+    delay = backoff_delay(
+        record.attempts + 1,
+        base=settings.poll_base_seconds,
+        cap=settings.poll_cap_seconds,
+        jitter=0.0,
     )
-    _remove_audio(compressed)
-    return text
+    await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
+    return None
 
 
 def _llm_error_line(exc: BaseException) -> str:

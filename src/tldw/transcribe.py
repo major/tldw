@@ -1,8 +1,9 @@
 """OpenAI ``gpt-transcribe`` client for tldw.
 
 This module is a thin async wrapper around ``client.audio.transcriptions.create``
-from the official ``openai`` SDK. Chunks are sent sequentially under one
-deadline; retries and backoff are the worker's job, not this module's.
+from the official ``openai`` SDK, loaded only when transcription is requested.
+Chunks are sent sequentially under one deadline. The adapter classifies known
+failures; retry scheduling and terminal transitions are the worker's job.
 
 US-English-always contract
 --------------------------
@@ -39,9 +40,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-import openai
-from openai import AsyncOpenAI
-
 from tldw.transcription_audio import (
     PREPARATION_REASONS,
     AudioPreparationError,
@@ -61,8 +59,13 @@ DEFAULT_TIMEOUT_SECONDS: float = 600.0
 # and tldw's contract is: US English always. No caller can override this.
 TRANSCRIBE_LANGUAGES: tuple[str, ...] = ("en",)
 
+# Fixed messages that may safely leave the adapter, keyed by reason identifier.
 REASONS = {
     **PREPARATION_REASONS,
+    "missing_api_key": "api_key is required",
+    "api_failed": "Transcription API failed.",
+    "connection_failed": "Transcription connection failed.",
+    "timeout": "Transcription timed out.",
     "duration_limit": "Audio exceeds the provider duration limit.",
     "size_limit": "Audio exceeds the provider upload size limit.",
     "context_limit": "Audio exceeds the provider context limit.",
@@ -71,43 +74,51 @@ REASONS = {
 }
 
 
-class TranscribeError(RuntimeError):
-    """Raised when transcription fails in a way the worker can classify.
+# Recognized provider codes for billing guidance and rate-limit diagnostics.
+_QUOTA_CODES = frozenset({"credit_balance_exhausted", "insufficient_quota"})
+_SAFE_ERROR_CODES = _QUOTA_CODES | {"rate_limit_exceeded"}
 
-    ``status_code`` carries the HTTP status from an ``APIStatusError`` (for
-    example 429 for rate limiting) so the worker can choose between a
-    RATE_LIMITED retry and GIVE_UP_AUDIO. It is ``None`` for local failures
-    such as a missing API key.
+
+class TranscribeError(RuntimeError):
+    """Provider-independent failure contract for production and injected transcribers.
+
+    ``permanent`` tells the worker whether retrying can help. HTTP 4xx other
+    than 429 are always permanent; use ``permanent=True`` for deterministic
+    failures without an HTTP status. ``detail`` is safe for logs, queue
+    details, and alerts. ``status_code`` and the allowlisted ``error_code``
+    are optional diagnostics, not inputs to the worker's retry policy.
     """
 
     def __init__(
         self,
-        message: str,
         *,
         status_code: int | None = None,
         error_code: str | None = None,
         reason: str | None = None,
         permanent: bool = False,
     ) -> None:
-        """Store the message and optional HTTP status code."""
-        super().__init__(message)
+        """Classify the failure and render a detail from safe diagnostics only."""
         self.status_code = status_code
-        self.permanent = permanent
-        self.reason = REASONS.get(reason) if reason is not None else None
-        self.error_code = (
-            error_code
-            if error_code
-            in {"credit_balance_exhausted", "insufficient_quota", "rate_limit_exceeded"}
-            else None
+        self.permanent = permanent or (
+            status_code is not None and 400 <= status_code < 500 and status_code != 429
         )
+        self.reason = REASONS.get(reason) if reason is not None else None
+        self.error_code = error_code if error_code in _SAFE_ERROR_CODES else None
+        if self.error_code in _QUOTA_CODES:
+            self.detail = "OpenAI credits or quota exhausted; check billing."
+        elif status_code is not None:
+            self.detail = f"Transcription failed (HTTP {status_code})."
+            if self.reason:
+                self.detail += f" {self.reason}"
+        elif reason in PREPARATION_REASONS:
+            self.detail = f"Transcription failed. {self.reason}"
+        else:
+            self.detail = self.reason or "Transcription failed."
+        super().__init__(self.detail)
 
 
-def _provider_reason(body: object) -> str | None:
+def _provider_reason(body: dict[str, Any]) -> str | None:
     """Classify bounded provider fields without exposing their contents."""
-    if not isinstance(body, dict):
-        return None
-    if isinstance(body.get("error"), dict):
-        body = body["error"]
     codes = {
         "context_length_exceeded": "context_limit",
         "audio_duration_exceeded": "duration_limit",
@@ -150,6 +161,23 @@ def _provider_reason(body: object) -> str | None:
     )
 
 
+def _status_failure(status_code: int, body: object) -> TranscribeError:
+    """Normalize both flat and nested provider envelopes into a safe status failure."""
+    if not isinstance(body, dict):
+        return TranscribeError(status_code=status_code)
+    error = body.get("error")
+    if isinstance(error, dict):
+        body = error
+    code = body.get("code")
+    if body.get("type") == "insufficient_quota":
+        code = "insufficient_quota"
+    return TranscribeError(
+        status_code=status_code,
+        error_code=code if isinstance(code, str) else None,
+        reason=_provider_reason(body),
+    )
+
+
 def build_prompt(
     *,
     title: str | None = None,
@@ -185,10 +213,10 @@ async def transcribe(
 ) -> str:
     """Transcribe an audio file via OpenAI's /v1/audio/transcriptions.
 
-    Returns the plain transcript text. The worker owns retry
-    scheduling. The language is hardcoded to ``en`` (see module docstring)
-    - no caller input can change it. ``response_format="json"`` is the
-    only format gpt-transcribe accepts.
+    Returns the plain transcript text or raises :class:`TranscribeError` for
+    known failures. The worker owns retry scheduling. The language is
+    hardcoded to ``en`` (see module docstring) - no caller input can change it.
+    ``response_format="json"`` is the only format gpt-transcribe accepts.
 
     ``prompt`` and ``keywords`` are forwarded to the API only when set;
     ``None``/empty values are omitted so the model isn't given useless
@@ -201,7 +229,10 @@ async def transcribe(
     # Defense in depth: the worker checks this too, but a missing key here
     # should fail fast and clearly rather than reaching the network.
     if not api_key:
-        raise TranscribeError("api_key is required")
+        raise TranscribeError(reason="missing_api_key", permanent=True)
+
+    # Keep the SDK off the app's import path. Only the real adapter needs it.
+    import openai
 
     call_kwargs: dict[str, Any] = {
         "model": model,
@@ -213,10 +244,11 @@ async def transcribe(
     if keywords:
         call_kwargs["keywords"] = list(keywords)
 
+    # Suppress exception chains below so tracebacks don't print raw failure text.
     try:
         async with asyncio.timeout(timeout_s):
             async with audio_chunks(audio_path) as chunks:
-                async with AsyncOpenAI(
+                async with openai.AsyncOpenAI(
                     api_key=api_key, base_url=base_url, max_retries=0
                 ) as client:
                     transcripts = []
@@ -237,26 +269,12 @@ async def transcribe(
                         transcripts.append(result.text)
                     return "\n\n".join(transcripts)
     except AudioPreparationError as exc:
-        raise TranscribeError(
-            str(exc), reason=exc.reason, permanent=exc.permanent
-        ) from exc
+        raise TranscribeError(reason=exc.reason, permanent=exc.permanent) from None
     except openai.APIStatusError as exc:
-        body = exc.body
-        if isinstance(body, dict) and isinstance(body.get("error"), dict):
-            body = body["error"]
-        code = body.get("code") if isinstance(body, dict) else None
-        if not isinstance(code, str):
-            code = None
-        if isinstance(body, dict) and body.get("type") == "insufficient_quota":
-            code = "insufficient_quota"
-        category = _provider_reason(body)
-        reason = REASONS.get(category) if category else None
-        message = f"transcription failed with status {exc.status_code}"
-        if reason:
-            message += f": {reason}"
-        raise TranscribeError(
-            message,
-            status_code=exc.status_code,
-            error_code=code,
-            reason=category,
-        ) from exc
+        raise _status_failure(exc.status_code, exc.body) from None
+    except (TimeoutError, openai.APITimeoutError):
+        raise TranscribeError(reason="timeout") from None
+    except openai.APIConnectionError:
+        raise TranscribeError(reason="connection_failed") from None
+    except openai.APIError:
+        raise TranscribeError(reason="api_failed", permanent=True) from None

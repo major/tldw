@@ -1,5 +1,5 @@
-# The tldw-data volume holds the SQLite queue and the audio pipeline's .txt
-# transcript cache. This MUST be persistent (named volume or host bind). An
+# The tldw-data volume holds the SQLite queue, compressed audio and transcripts.
+# This MUST be persistent (named volume or host bind). An
 # emptyDir loses data on reschedule, and because the PubSubHubbub hub does not
 # redeliver after a 200 response, queue loss means silently dropped videos.
 services:
@@ -22,6 +22,7 @@ services:
     environment:
       TLDW_QUEUE_FILE: ${TLDW_QUEUE_FILE:-/data/queue.sqlite3}
       TLDW_TRANSCRIPT_DIR: ${TLDW_TRANSCRIPT_DIR:-/data/transcripts}
+      TLDW_AUDIO_DIR: ${TLDW_AUDIO_DIR:-/data/audio}
       TLDW_DISCORD_WEBHOOK_URL: ${TLDW_DISCORD_WEBHOOK_URL:-}
       TLDW_POLL_BASE_SECONDS: ${TLDW_POLL_BASE_SECONDS:-600}
       TLDW_POLL_CAP_SECONDS: ${TLDW_POLL_CAP_SECONDS:-3600}

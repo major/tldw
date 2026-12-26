@@ -293,18 +293,14 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
             )
 
     sends = []
-    iterations = 0
 
     async def send_embeds(_client, url, _embeds):
         """Record the destination for each message."""
         sends.append(url)
 
     async def stop(_delay: float) -> None:
-        """Stop after two iterations, even if delivery is broken."""
-        nonlocal iterations
-        iterations += 1
-        if iterations == 2:
-            raise asyncio.CancelledError
+        """Stop once the scheduler runs out of eligible work."""
+        raise asyncio.CancelledError
 
     monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
     # Act
@@ -374,7 +370,6 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     registry = load_topics(topic_file)
     analyzed = []
     requests = []
-    iterations = 0
 
     class Analyzer:
         """Record the configured prompt for each saved route."""
@@ -404,11 +399,8 @@ async def test_callback_restart_reassignment_preserves_saved_route(
         return httpx2.Response(204)
 
     async def stop(_delay: float) -> None:
-        """Bound the worker even if routing or delivery breaks."""
-        nonlocal iterations
-        iterations += 1
-        if iterations == 2:
-            raise asyncio.CancelledError
+        """Stop once the scheduler runs out of eligible work."""
+        raise asyncio.CancelledError
 
     monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
     worker_settings = settings.model_copy(update={"openai_api_key": "key"})
@@ -773,10 +765,9 @@ async def test_failed_summary_does_not_block_other_topic(
         queue_store.enqueue(make_video_entry(video), topic_id=topic)
         queue_store.reschedule(video, transcript_path=str(transcript))
     requests = []
-    iterations = 0
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        """Reject the first destination and accept the second."""
+        """Reject a bad destination and accept the other."""
         requests.append(str(request.url))
         return httpx2.Response(403 if "sentinel" in str(request.url) else 204)
 
@@ -785,11 +776,8 @@ async def test_failed_summary_does_not_block_other_topic(
         return make_takeaways()
 
     async def stop(_delay: float) -> None:
-        """Stop after two iterations, even if delivery is broken."""
-        nonlocal iterations
-        iterations += 1
-        if iterations == 2:
-            raise asyncio.CancelledError
+        """Stop once the scheduler runs out of eligible work."""
+        raise asyncio.CancelledError
 
     # Act
     caplog.set_level(logging.INFO)

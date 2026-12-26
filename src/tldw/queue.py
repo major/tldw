@@ -23,12 +23,19 @@ and the writer proceed without blocking each other and makes commits crash safe,
 while NORMAL drops the extra fsync per commit that FULL would require. For a
 queue that can be rebuilt from missed notifications this is the right trade
 between durability and latency.
+
+Separately from thread confinement, an exclusive sidecar lock restricts video
+claims to one scheduler at a time. SQLite persists claims independently of
+retry schedules and cached stage paths. The next scheduler clears abandoned
+claims only after acquiring the lock.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import sqlite3
 import time
 from collections.abc import Collection, Iterable
@@ -56,7 +63,8 @@ logger = logging.getLogger(__name__)
 # retained for historical rows; new 429s are tracked by the shared circuit.
 # ``audio_path`` holds the path to the compressed audio file on disk once the
 # download + compress stages have finished; the worker skips both stages on a
-# later pass when this column is set.
+# later pass when this column is set. ``claimed`` tracks in-flight work without
+# changing whether a row is pending.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
     video_id        TEXT PRIMARY KEY,
@@ -75,7 +83,8 @@ CREATE TABLE IF NOT EXISTS videos (
     detail          TEXT,
     rate_limit_streak INTEGER NOT NULL DEFAULT 0,
     llm_attempts    INTEGER NOT NULL DEFAULT 0,
-    topic_id TEXT NOT NULL DEFAULT 'default'
+    topic_id TEXT NOT NULL DEFAULT 'default',
+    claimed         INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_due
     ON videos(next_attempt_at)
@@ -109,13 +118,13 @@ CREATE TABLE IF NOT EXISTS failure_alerts (
 );
 """
 
-# Queue files created before rate_limit_streak existed need the column added.
-# The ALTER is attempted on every open; a "duplicate column name" error just
-# means the column is already present, which is the state we want.
+# Add columns missing from older queue files. Each ALTER is attempted on every
+# open, and a duplicate-column error means the database already has the column.
 _MIGRATIONS = (
     "ALTER TABLE videos ADD COLUMN rate_limit_streak INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE videos ADD COLUMN audio_path TEXT",
     "ALTER TABLE videos ADD COLUMN llm_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE videos ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
 )
 
 
@@ -207,8 +216,10 @@ class QueueStore:
 
     def __init__(self, path: Path) -> None:
         """Open or create the queue at ``path`` and ensure the schema exists."""
+        path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
+        self._processing_fd: int | None = None
         self._closed = False
         self._conn = sqlite3.connect(str(path))
         try:
@@ -228,10 +239,9 @@ class QueueStore:
         for statement in _MIGRATIONS:
             try:
                 self._conn.execute(statement)
-            except sqlite3.OperationalError:
-                # The column already exists on a database created with the
-                # current schema; nothing to migrate.
-                pass
+            except sqlite3.OperationalError as exc:
+                if not str(exc).startswith("duplicate column name:"):
+                    raise
         columns = {
             row["name"] for row in self._conn.execute("PRAGMA table_info(videos)")
         }
@@ -430,6 +440,94 @@ class QueueStore:
         with self._conn:
             self._conn.execute("DELETE FROM youtube_alerts WHERE id = ?", (alert_id,))
 
+    def start_processing(self) -> bool:
+        """Take the scheduler lock without waiting and recover abandoned claims.
+
+        Return False if any scheduler already owns this queue, including this
+        store. Opening the queue and ordinary writes do not take this lock.
+        """
+        self._ensure_open()
+        if self._processing_fd is not None:
+            return False
+        lock_path = self._path.with_name(self._path.name + ".processing.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            with self._conn:
+                self._conn.execute("UPDATE videos SET claimed = 0 WHERE claimed = 1")
+            self._processing_fd = fd
+            return True
+        finally:
+            if self._processing_fd is None:
+                os.close(fd)
+
+    def stop_processing(self) -> None:
+        """Clear any undelivered claims and release scheduler ownership."""
+        if self._processing_fd is not None:
+            fd, self._processing_fd = self._processing_fd, None
+            try:
+                if not self._closed:
+                    with self._conn:
+                        self._conn.execute("UPDATE videos SET claimed = 0 WHERE claimed = 1")
+            finally:
+                # Never unlink the sidecar: all contenders lock the same inode.
+                os.close(fd)
+
+    def _ensure_processing(self) -> None:
+        """Require an open store that owns the scheduler lock."""
+        self._ensure_open()
+        if self._processing_fd is None:
+            raise RuntimeError("queue store does not have processing ownership")
+
+    def claim_due(
+        self,
+        now: float,
+        *,
+        topic_ids: Collection[str] | None = None,
+        cached_only: bool = False,
+    ) -> QueueRecord | None:
+        """Persist a claim on the earliest eligible pending row due by ``now``."""
+        self._ensure_processing()
+        query = self._first_pending_clause(
+            due_by=now, topic_ids=topic_ids, cached_only=cached_only, unclaimed=True
+        )
+        if query is None:
+            return None
+        clause, params = query
+        with self._conn:
+            rows = self._conn.execute(
+                "UPDATE videos SET claimed = 1 WHERE video_id = "
+                f"(SELECT video_id {clause}) RETURNING *",
+                params,
+            ).fetchall()
+            return self._row_to_record(rows[0]) if rows else None
+
+    def next_processing_deadline(
+        self, *, topic_ids: Collection[str] | None = None, cached_only: bool = False
+    ) -> float | None:
+        """Return the earliest eligible unclaimed deadline, due now or in the future."""
+        self._ensure_processing()
+        query = self._first_pending_clause(
+            due_by=None, topic_ids=topic_ids, cached_only=cached_only, unclaimed=True
+        )
+        if query is None:
+            return None
+        clause, params = query
+        row = self._conn.execute(f"SELECT next_attempt_at {clause}", params).fetchone()
+        return row["next_attempt_at"] if row is not None else None
+
+    def release_claim(self, video_id: str) -> None:
+        """Clear the video's claim without changing its stage paths or schedule."""
+        self._ensure_processing()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE videos SET claimed = 0 WHERE video_id = ? AND claimed = 1",
+                (video_id,),
+            )
+
     def next_due(
         self, now: float | None = None, *, topic_ids: Collection[str] | None = None,
         cached_only: bool = False,
@@ -458,10 +556,30 @@ class QueueStore:
         topic_ids: Collection[str] | None,
         cached_only: bool,
     ) -> QueueRecord | None:
-        """Find the first eligible row in the open store, with an optional due cutoff."""
+        """Find the first eligible pending row, regardless of claim status."""
+        query = self._first_pending_clause(
+            due_by=due_by, topic_ids=topic_ids, cached_only=cached_only
+        )
+        if query is None:
+            return None
+        clause, params = query
+        row = self._conn.execute(f"SELECT * {clause}", params).fetchone()
+        return self._row_to_record(row) if row is not None else None
+
+    @staticmethod
+    def _first_pending_clause(
+        *,
+        due_by: float | None,
+        topic_ids: Collection[str] | None,
+        cached_only: bool,
+        unclaimed: bool = False,
+    ) -> tuple[str, list[object]] | None:
+        """Build a query clause that selects the earliest eligible pending row."""
         if topic_ids is not None and not topic_ids:
             return None
         filters = ["terminal_state IS NULL"]
+        if unclaimed:
+            filters.append("claimed = 0")
         params: list[object] = []
         if due_by is not None:
             filters.append("next_attempt_at <= ?")
@@ -472,15 +590,10 @@ class QueueStore:
             params.extend(topic_ids)
         if cached_only:
             filters.append("(audio_path IS NOT NULL OR transcript_path IS NOT NULL)")
-        row = self._conn.execute(
-            "SELECT * FROM videos WHERE "
-            + " AND ".join(filters)
-            + " ORDER BY next_attempt_at LIMIT 1",
+        return (
+            "FROM videos WHERE " + " AND ".join(filters) + " ORDER BY next_attempt_at LIMIT 1",
             params,
-        ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_record(row)
+        )
 
     def mark_attempt(
         self,
@@ -743,11 +856,14 @@ class QueueStore:
         return result
 
     def close(self) -> None:
-        """Close the connection. Safe to call more than once."""
+        """Close the connection and release scheduler ownership, if held."""
         if self._closed:
             return
-        self._conn.close()
-        self._closed = True
+        try:
+            self.stop_processing()
+        finally:
+            self._conn.close()
+            self._closed = True
 
 
 def open_store(path: Path) -> QueueStore:

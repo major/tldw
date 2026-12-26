@@ -50,11 +50,10 @@ LABEL org.opencontainers.image.created="${BUILD_TIME}"
 ENV TLDW_GIT_SHA=${GIT_SHA} \
     TLDW_BUILD_TIME=${BUILD_TIME}
 
-# Persistent storage defaults. The tldw-data volume mounts at /data, so the
-# queue database and the audio pipeline's .txt transcript cache live there by
-# default. Operators override these only when they want a different layout.
+# Keep the SQLite queue and both pipeline checkpoints on the /data volume.
 ENV TLDW_QUEUE_FILE=/data/queue.sqlite3 \
-    TLDW_TRANSCRIPT_DIR=/data/transcripts
+    TLDW_TRANSCRIPT_DIR=/data/transcripts \
+    TLDW_AUDIO_DIR=/data/audio
 
 # ffmpeg is required by yt-dlp for format postprocessing (merging separate
 # video/audio streams, transcoding, extracting audio, etc.). Install it from

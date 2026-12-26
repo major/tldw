@@ -9,7 +9,8 @@ When a new video is committed to the queue, the handler signals the worker.
 
 The lifespan subscribes every resolved channel at startup using a shared HTTP
 client. A background renewal loop then re-subscribes the same channels before
-the hub lease expires so notifications keep flowing.
+the hub lease expires so notifications keep flowing. Operational alerts are
+delivered by a separate background task, independently of video processing.
 
 Settings are attached to ``app.state.settings`` so handlers can read them from
 the request without importing global state. The shared HTTP client is attached
@@ -32,6 +33,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from tldw import _version
+from tldw import alerts as tldw_alerts
 from tldw import config as tldw_config
 from tldw import hub as tldw_hub
 from tldw import queue as tldw_queue
@@ -213,15 +215,14 @@ def create_app(
 
     The settings are stored on ``app.state.settings`` so handlers can read them
     from the request. The lifespan opens a shared HTTP client, subscribes every
-    resolved channel, and runs the renewal loop and transcript worker. It
-    cancels the tasks before closing resources. Passing a transport lets tests
-    use an ``httpx2.MockTransport`` so the real ``hub.subscribe`` runs against
-    a recorded in-memory wire.
+    resolved channel, and runs renewal, transcript processing, and configured
+    alert delivery. It cancels the tasks before closing resources. Passing a
+    transport lets tests run real HTTP callers against a recorded in-memory wire.
     """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        """Open the queue, share a wakeup event, and manage background tasks."""
+        """Open shared resources and supervise the renewal, video, and alert tasks."""
         settings: Settings = app.state.settings
         transcript_wakeup = asyncio.Event()
         app.state.transcript_wakeup = transcript_wakeup
@@ -251,12 +252,12 @@ def create_app(
                 )
                 app.state.queue = None
             topics: TopicRegistry | None = app.state.topics
+            drainable = (
+                {key for key, topic in topics.topics.items() if topic.webhook_url}
+                if topics is not None
+                else ({"default"} if settings.discord_webhook_url else set())
+            )
             if app.state.queue is not None:
-                drainable = (
-                    {key for key, topic in topics.topics.items() if topic.webhook_url}
-                    if topics is not None
-                    else ({"default"} if settings.discord_webhook_url else set())
-                )
                 for topic_id, counts in app.state.queue.routing_counts().items():
                     if topic_id not in drainable:
                         logger.warning(
@@ -266,16 +267,9 @@ def create_app(
                         )
             await _subscribe_resolved_channels(app, client)
             app.state.renewal_task = asyncio.create_task(_renewal_loop(app, client))
-            has_destination = (
-                any(topic.webhook_url for topic in topics.topics.values())
-                if topics is not None
-                else bool(settings.discord_webhook_url)
-            )
-            if app.state.queue is None or not has_destination:
-                # No queue or no usable webhook means the worker has nothing to
-                # drain or nowhere to send; skip the task entirely. The
-                # falsy check also catches an empty string, which is what the
-                # shipped manifests set by default.
+            app.state.alert_task = None
+            if app.state.queue is None or not drainable:
+                # Without a queue and a usable destination, neither worker can drain.
                 app.state.transcript_task = None
             else:
                 app.state.transcript_task = asyncio.create_task(
@@ -288,12 +282,21 @@ def create_app(
                         wakeup=transcript_wakeup,
                     )
                 )
+                if settings.discord_alert_user_id:
+                    app.state.alert_task = asyncio.create_task(
+                        tldw_alerts.alert_loop(
+                            settings, app.state.queue, client, registry=topics
+                        )
+                    )
             try:
                 yield
             finally:
-                # Cancel both background tasks before the client and the queue
-                # close so neither task can touch a closed resource.
-                for task in (app.state.transcript_task, app.state.renewal_task):
+                # Stop background tasks before closing their shared resources.
+                for task in (
+                    app.state.alert_task,
+                    app.state.transcript_task,
+                    app.state.renewal_task,
+                ):
                     if task is None:
                         continue
                     task.cancel()

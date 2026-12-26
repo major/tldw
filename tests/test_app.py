@@ -8,6 +8,7 @@ video. The POST tests are sociable: they drive the real ``feed.parse_atom`` and
 the real ``renderer.format_video_line`` and observe stdout, so they exercise the
 whole path instead of mocking the parser or the renderer. The legacy allowlist
 concurrency test uses two in-process ASGI requests on the same event loop.
+Lifespan tests also exercise queue workers with SQLite and a mocked HTTP wire.
 """
 
 from __future__ import annotations
@@ -15,9 +16,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac as _hmac
+import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -34,11 +37,12 @@ from helpers import (
     never_sleep,
     read_titles,
 )
-from tldw import _version, worker
+from tldw import _version, alerts, worker
 from tldw.app import _renewal_loop, create_app, renewal_delay
+from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.feed import VideoEntry
-from tldw.queue import QueueRecord, TerminalState, open_store
+from tldw.queue import QueueRecord, QueueStore, TerminalState, open_store
 
 
 @pytest.fixture
@@ -864,28 +868,180 @@ def test_lifespan_starts_transcript_task(tmp_path: Path) -> None:
         assert app.state.transcript_task.done() is False
 
 
-async def test_lifespan_worker_returns_without_openai_key(tmp_path: Path) -> None:
-    """A worker task starts and exits cleanly when the OpenAI key is missing."""
+# Syntactically valid Discord user ID for the mock requests.
+_ALERT_USER_ID = "123456789012345678"
+
+# Test-only Discord destination handled by MockTransport in delivery tests.
+_ALERT_WEBHOOK = "https://discord.test/api/webhooks/alerts/token"
+
+
+def _queue_video_failure(store: QueueStore) -> None:
+    """Seed a terminal download failure with an unsent alert in SQLite."""
+    assert store.enqueue(make_video_entry("failed-video"))
+    store.mark_terminal(
+        "failed-video",
+        TerminalState.GIVE_UP_AUDIO,
+        failure_alert=("download", "Download unavailable."),
+    )
+    assert store.next_failure_alert() is not None
+
+
+async def _wait_for_alert_acknowledgement(store: QueueStore) -> None:
+    """Wait for the sender to persist the Discord acknowledgement."""
+    async with asyncio.timeout(2):
+        while store.next_failure_alert() is not None:
+            await asyncio.sleep(0.01)
+
+
+async def test_lifespan_delivers_alert_while_video_worker_waits_for_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alert queued during a stuck download is sent before it returns."""
+    settings = make_settings(
+        tmp_path,
+        callback_url=None,
+        discord_webhook_url=_ALERT_WEBHOOK,
+        discord_alert_user_id=_ALERT_USER_ID,
+        openai_api_key="sk-test",
+        audio_dir=tmp_path / "audio",
+    )
+    with closing(open_store(settings.queue_file)) as store:
+        assert store.enqueue(make_video_entry("waiting-video"))
+    download_started = asyncio.Event()
+    download_finished = asyncio.Event()
+
+    async def hold_download(_url: str, **_kwargs: object) -> DownloadResult:
+        """Hold the real worker at its external audio download boundary."""
+        download_started.set()
+        try:
+            return await asyncio.Future[DownloadResult]()
+        finally:
+            download_finished.set()
+
+    monkeypatch.setattr(worker, "audio_download", hold_download)
+    monkeypatch.setattr(alerts, "ALERT_POLL_SECONDS", 0.01)
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+    app = create_app(settings, transport=transport)
+
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(download_started.wait(), timeout=2)
+        store = app.state.queue
+        _queue_video_failure(store)
+        await _wait_for_alert_acknowledgement(store)
+
+        assert not download_finished.is_set()
+        assert store.counts()["pending"] == 1
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.method == "POST"
+        assert str(request.url) == f"{_ALERT_WEBHOOK}?wait=true"
+        payload = json.loads(request.content)
+        assert payload["content"].startswith(f"<@{_ALERT_USER_ID}> ")
+        assert "URL: https://www.youtube.com/watch?v=failed-video" in payload["content"]
+        assert "Reason: Download unavailable." in payload["content"]
+
+
+@pytest.mark.parametrize("missing", ["alert-id", "destination", "queue"])
+def test_lifespan_skips_alert_task_without_requirements(
+    tmp_path: Path, missing: str
+) -> None:
+    """Each missing alert prerequisite independently prevents task startup."""
+    queue_file = tmp_path / "queue.sqlite3"
+    if missing == "queue":
+        blocking_file = tmp_path / "not-a-directory"
+        blocking_file.touch()
+        queue_file = blocking_file / queue_file.name
+    settings = make_settings(
+        tmp_path,
+        callback_url=None,
+        discord_alert_user_id=None if missing == "alert-id" else _ALERT_USER_ID,
+        discord_webhook_url=None if missing == "destination" else _ALERT_WEBHOOK,
+        openai_api_key=None,
+        queue_file=queue_file,
+    )
+    app = create_app(settings)
+
+    with TestClient(app):
+        assert (app.state.queue is None) == (missing == "queue")
+        assert app.state.alert_task is None
+
+
+async def test_lifespan_awaits_cancelled_alert_before_closing_resources(
+    tmp_path: Path,
+) -> None:
+    """An in-flight Discord request unwinds with both resources still open."""
+    settings = make_settings(
+        tmp_path,
+        callback_url=None,
+        discord_alert_user_id=_ALERT_USER_ID,
+        discord_webhook_url=_ALERT_WEBHOOK,
+        openai_api_key=None,
+    )
+    with closing(open_store(settings.queue_file)) as store:
+        _queue_video_failure(store)
+    request_started = asyncio.Event()
+    request_cleaned_up = asyncio.Event()
+
+    async def hold_alert(_request: httpx2.Request) -> httpx2.Response:
+        """Hold delivery until shutdown, then check its resources during cleanup."""
+        request_started.set()
+        try:
+            return await asyncio.Future[httpx2.Response]()
+        finally:
+            # A mere cancel() must not let the lifespan race past async cleanup.
+            await asyncio.sleep(0)
+            assert not app.state.http_client.is_closed
+            assert app.state.queue.next_failure_alert() is not None
+            request_cleaned_up.set()
+
+    app = create_app(settings, transport=httpx2.MockTransport(hold_alert))
+    async with app.router.lifespan_context(app):
+        task = app.state.alert_task
+        assert isinstance(task, asyncio.Task)
+        await asyncio.wait_for(request_started.wait(), timeout=2)
+        assert not task.done()
+
+    assert task.cancelled()
+    assert request_cleaned_up.is_set()
+    assert app.state.http_client.is_closed
+    with pytest.raises(RuntimeError, match="queue store is closed"):
+        app.state.queue.next_failure_alert()
+    with closing(open_store(settings.queue_file)) as store:
+        alert = store.next_failure_alert()
+        assert alert is not None and alert.video_id == "failed-video"
+
+
+async def test_lifespan_drains_startup_alert_without_openai_key(tmp_path: Path) -> None:
+    """Without an OpenAI key, the video worker exits but startup alerts drain."""
     # Arrange
     settings = make_settings(
         tmp_path,
-        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        discord_webhook_url=_ALERT_WEBHOOK,
+        discord_alert_user_id=_ALERT_USER_ID,
         openai_api_key=None,
         callback_url=None,
         audio_dir=tmp_path / "audio",
     )
-    app = create_app(settings)
+    with closing(open_store(settings.queue_file)) as store:
+        _queue_video_failure(store)
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+    app = create_app(settings, transport=transport)
 
     # Act
     async with app.router.lifespan_context(app):
         task = app.state.transcript_task
         assert isinstance(task, asyncio.Task)
         await asyncio.wait_for(task, timeout=2)
+        await _wait_for_alert_acknowledgement(app.state.queue)
 
         # Assert
         assert task.done()
         assert not task.cancelled()
         assert not settings.audio_dir.exists()
+        assert len(requests) == 1
+        assert "Stage: download" in json.loads(requests[0].content)["content"]
 
 
 def test_lifespan_skips_transcript_task_without_webhook(tmp_path: Path) -> None:
@@ -1003,7 +1159,7 @@ async def test_idle_transcript_worker_picks_up_new_work(
     monkeypatch: pytest.MonkeyPatch,
     trigger: str,
 ) -> None:
-    """Process work committed during the idle wait or just before it starts."""
+    """Drain after a wakeup during idle, a pre-set wakeup, or a fallback poll."""
     settings = make_settings(
         tmp_path,
         hub_secret=_HMAC_SECRET,
@@ -1013,29 +1169,32 @@ async def test_idle_transcript_worker_picks_up_new_work(
         audio_download_delay_seconds=0,
     )
     app = create_app(settings)
-    checked_queue = asyncio.Event()
+    waiting_for_work = asyncio.Event()
     allow_idle = asyncio.Event()
     processed: asyncio.Queue[str] = asyncio.Queue()
-
-    async def flush_alert(*args: object, **kwargs: object) -> bool:
-        """Optionally pause the worker between its empty lookup and idle wait."""
-        checked_queue.set()
-        if trigger == "going-idle":
-            await allow_idle.wait()
-        return True
 
     async def process_record(record: QueueRecord, *args: object, **kwargs: object) -> None:
         """Observe the row selected by the real worker without doing media I/O."""
         processed.put_nowait(record.video_id)
 
-    monkeypatch.setattr(worker, "flush_failure_alert", flush_alert)
     monkeypatch.setattr(worker, "_process_record_audio", process_record)
 
     if trigger == "poll":
         monkeypatch.setattr(worker, "DEFAULT_EMPTY_QUEUE_SLEEP", 0)
 
     async with app.router.lifespan_context(app):
-        await asyncio.wait_for(checked_queue.wait(), timeout=2)
+        wakeup = app.state.transcript_wakeup
+        original_wait = wakeup.wait
+
+        async def observe_wait() -> bool:
+            """For going-idle, allow the signal before the Event registers a waiter."""
+            waiting_for_work.set()
+            if trigger == "going-idle":
+                await allow_idle.wait()
+            return await original_wait()
+
+        monkeypatch.setattr(wakeup, "wait", observe_wait)
+        await asyncio.wait_for(waiting_for_work.wait(), timeout=2)
         if trigger == "poll":
             # A separate writer cannot set the app's event.
             store = open_store(settings.queue_file)

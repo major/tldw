@@ -6,6 +6,7 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -511,9 +512,9 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
 
 
 async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
-    tmp_path: Path, topic_file: Path
+    tmp_path: Path, topic_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Disabled routes drain, while one bad alert destination cools independently."""
+    """The alert loop retries even a disabled route without delaying healthy routes."""
     # Arrange
     doc = json.loads(topic_file.read_text())
     doc["topics"]["default"]["enabled"] = False
@@ -530,30 +531,36 @@ async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
         store.enqueue(make_video_entry(video), topic_id=route)
         store.enqueue_failure_alert(video, "stage", "failure", False)
         store.mark_terminal(video, TerminalState.GIVE_UP_NEVER)
-    requests = []
+    requests: list[tuple[str, float]] = []
+    elapsed = 0.0
+
+    def monotonic() -> float:
+        """Provide a fake clock just for the alert cooldowns."""
+        return elapsed
 
     def respond(request: httpx2.Request) -> httpx2.Response:
-        """Fail only the first topic's destination."""
-        requests.append(str(request.url))
-        return httpx2.Response(403 if "/one?" in str(request.url) else 204)
+        """Reject only the disabled topic's first request."""
+        requests.append((request.url.path, elapsed))
+        return httpx2.Response(403 if len(requests) == 1 else 204)
 
-    # Act
-    cooldowns: dict[str, float] = {}
+    async def advance(delay: float) -> None:
+        """Advance through cooldown polls and stop once the backlog drains."""
+        nonlocal elapsed
+        assert elapsed < 120
+        if len(requests) >= 3:
+            raise asyncio.CancelledError
+        elapsed += delay
+
+    monkeypatch.setattr(alerts, "time", SimpleNamespace(monotonic=monotonic))
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
-        assert not await alerts.flush_failure_alert(
-            settings, store, client, registry=registry, cooldowns=cooldowns
-        )
-        assert await alerts.flush_failure_alert(
-            settings, store, client, registry=registry, cooldowns=cooldowns
-        )
+        with pytest.raises(asyncio.CancelledError):
+            await alerts.alert_loop(settings, store, client, registry=registry, sleep=advance)
 
-    # Assert
-    assert [url.split("?")[0] for url in requests] == [
-        "https://example.test/one",
-        "https://example.test/two",
-    ]
-    assert store.next_failure_alert(topic_ids=["second"]) is None
-    assert store.next_failure_alert(topic_ids=["default"]) is not None
+    assert [path for path, _ in requests] == ["/one", "/two", "/one"]
+    assert requests[0][1] == 0
+    assert requests[1][1] < 60
+    assert requests[2][1] == 60
+    assert store.next_failure_alert() is None
     store.close()
 
 
@@ -691,9 +698,10 @@ async def test_only_disabled_route_retries_one_terminal_analysis_alert(
                 analyze=fail_analysis,
                 sleep=stop,
             )
-        assert len(requests) == 1
-        assert "Stage: download" in requests[0][1]["content"]
+        assert requests == []  # The video worker only queues the notices.
         assert store.counts()["DONE"] == 1
+        assert await alerts.flush_failure_alert(settings, store, client, registry=registry)
+        assert "Stage: download" in requests[0][1]["content"]
         assert not await alerts.flush_failure_alert(settings, store, client, registry=registry)
         assert store.next_failure_alert() is not None
         assert await alerts.flush_failure_alert(settings, store, client, registry=registry)

@@ -11,6 +11,7 @@ The lifespan awaits a bounded batch of hub subscriptions at startup using a
 shared HTTP client. A background renewal loop then re-subscribes the same
 channels in bounded batches before the hub lease expires. Operational alerts
 are delivered by a separate background task, independently of video processing.
+All queue operations run on one dedicated SQLite thread.
 
 Settings are attached to ``app.state.settings`` so handlers can read them from
 the request without importing global state. The shared HTTP client is attached
@@ -20,12 +21,11 @@ to ``app.state.http_client`` so tests and later commits can reach it.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import hmac
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from xml.etree import ElementTree as ET
 
 import httpx2
@@ -36,12 +36,13 @@ from tldw import _version
 from tldw import alerts as tldw_alerts
 from tldw import config as tldw_config
 from tldw import hub as tldw_hub
-from tldw import queue as tldw_queue
 from tldw import worker as tldw_worker
+from tldw.async_queue import AsyncQueueStore
 from tldw.config import Settings
 from tldw.feed import VideoEntry, is_short_url, parse_atom
-from tldw.renderer import format_video_line
 from tldw.prompts import load_channel_prompts
+from tldw.queue import QueueStore
+from tldw.renderer import format_video_line
 from tldw.topics import TopicRegistry, load_topics
 
 __all__ = ["create_app", "renewal_delay"]
@@ -240,11 +241,14 @@ def create_app(
             app.state.topics = load_topics(settings.topics_file)
         else:
             app.state.topics = None
-        async with httpx2.AsyncClient(transport=transport) as client:
+        async with (
+            httpx2.AsyncClient(transport=transport) as client,
+            AsyncExitStack() as resources,
+        ):
             app.state.http_client = client
             settings.transcript_dir.mkdir(parents=True, exist_ok=True)
             try:
-                app.state.queue = tldw_queue.open_store(settings.queue_file)
+                store = await AsyncQueueStore.open(settings.queue_file)
             except Exception:
                 # A malformed or unreadable queue file must not stop the app
                 # from starting; notifications then degrade to print-only.
@@ -252,15 +256,19 @@ def create_app(
                     "failed to open queue store at %s; continuing without it",
                     settings.queue_file,
                 )
-                app.state.queue = None
+                store = None
+            else:
+                resources.push_async_callback(store.close)
+            app.state.queue = store
             topics: TopicRegistry | None = app.state.topics
             drainable = (
                 {key for key, topic in topics.topics.items() if topic.webhook_url}
                 if topics is not None
                 else ({"default"} if settings.discord_webhook_url else set())
             )
-            if app.state.queue is not None:
-                for topic_id, counts in app.state.queue.routing_counts().items():
+            if store is not None:
+                routing_counts = await store.run(QueueStore.routing_counts)
+                for topic_id, counts in routing_counts.items():
                     if topic_id not in drainable:
                         logger.warning(
                             "unroutable backlog topic=%s pending=%d alerts=%d",
@@ -270,14 +278,14 @@ def create_app(
             await _subscribe_resolved_channels(app, client)
             app.state.renewal_task = asyncio.create_task(_renewal_loop(app, client))
             app.state.alert_task = None
-            if app.state.queue is None or not drainable:
+            if store is None or not drainable:
                 # Without a queue and a usable destination, neither worker can drain.
                 app.state.transcript_task = None
             else:
                 app.state.transcript_task = asyncio.create_task(
                     tldw_worker.transcript_loop(
                         settings,
-                        app.state.queue,
+                        store,
                         client,
                         registry=topics,
                         channel_prompts=channel_prompts,
@@ -287,25 +295,30 @@ def create_app(
                 if settings.discord_alert_user_id:
                     app.state.alert_task = asyncio.create_task(
                         tldw_alerts.alert_loop(
-                            settings, app.state.queue, client, registry=topics
+                            settings, store, client, registry=topics
                         )
                     )
             try:
                 yield
             finally:
                 # Stop background tasks before closing their shared resources.
-                for task in (
-                    app.state.alert_task,
-                    app.state.transcript_task,
-                    app.state.renewal_task,
-                ):
-                    if task is None:
-                        continue
+                tasks = [
+                    task
+                    for task in (
+                        app.state.alert_task,
+                        app.state.transcript_task,
+                        app.state.renewal_task,
+                    )
+                    if task is not None
+                ]
+                for task in tasks:
                     task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
-                if app.state.queue is not None:
-                    app.state.queue.close()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        raise result
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = settings
@@ -350,9 +363,9 @@ def create_app(
         with 200 rather than an error: the hub retries failed deliveries, so
         raising would only cause it to hammer the callback.
 
-        The handler stays async so the request body can be awaited without
-        blocking the event loop. Only a successful new queue insert signals
-        the transcript worker.
+        Eligible entries are written in one transaction, awaited before
+        acknowledging the delivery. Only a successful new insert signals the
+        transcript worker.
         """
         body = await request.body()
 
@@ -418,36 +431,34 @@ def create_app(
                 entry for entry in entries if entry.channel_id in topics.by_channel
             ]
 
-        store = getattr(app.state, "queue", None)
+        store: AsyncQueueStore | None = getattr(app.state, "queue", None)
         wakeup: asyncio.Event | None = app.state.transcript_wakeup
-        for entry in entries:
-            if store is not None:
-                try:
-                    # The audio backend debounces the first download so YouTube's
-                    # pipeline has time to finish producing the audio track. A 0
-                    # here means "go immediately", which is what an operator who
-                    # set the delay to 0 wants.
-                    inserted = store.enqueue(
-                        entry,
-                        delay_seconds=settings.audio_download_delay_seconds,
-                        topic_id=topics.by_channel[entry.channel_id].topic_id
-                        if topics
-                        else "default",
-                    )
-                except Exception:
-                    # Best effort: the hub already got its 200, so a queue
-                    # failure must not turn into a 500 and an endless retry.
-                    # Treat the entry as shown so operators still see the video.
-                    logger.exception("queue enqueue failed for %s", entry.video_id)
-                    inserted = True
-                else:
-                    if inserted and wakeup is not None:
-                        wakeup.set()
+        # Without a successful enqueue we cannot detect duplicates, so print
+        # every eligible entry rather than silently losing the delivery.
+        inserted = [True] * len(entries)
+        if store is not None and entries:
+            batch = [
+                (
+                    entry,
+                    topics.by_channel[entry.channel_id].topic_id
+                    if topics is not None else "default",
+                )
+                for entry in entries
+            ]
+            try:
+                inserted = await store.run(
+                    QueueStore.enqueue_many,
+                    batch,
+                    delay_seconds=settings.audio_download_delay_seconds,
+                )
+            except Exception:
+                # A queue failure must not cause the hub to retry indefinitely.
+                logger.exception("queue enqueue failed for delivery: entries=%d", len(batch))
             else:
-                # Without a store there is no way to detect duplicates, so
-                # every delivery is treated as new and printed.
-                inserted = True
-            if inserted:
+                if any(inserted) and wakeup is not None:
+                    wakeup.set()
+        for entry, is_new in zip(entries, inserted, strict=True):
+            if is_new:
                 print(format_video_line(entry), flush=True)
             else:
                 # The hub re-delivered a video already in the queue. Log the
@@ -471,11 +482,11 @@ def create_app(
         Operators poll this to see backlog depth and how many videos have been
         given up on. When the queue store failed to open, returns 503.
         """
-        store = getattr(app.state, "queue", None)
+        store: AsyncQueueStore | None = getattr(app.state, "queue", None)
         if store is None:
             return JSONResponse(
                 {"error": "queue store unavailable"}, status_code=503
             )
-        return JSONResponse(store.counts())
+        return JSONResponse(await store.run(QueueStore.counts))
 
     return app

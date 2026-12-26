@@ -18,8 +18,9 @@ import hashlib
 import hmac as _hmac
 import json
 import logging
+import sqlite3
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -39,6 +40,7 @@ from helpers import (
 )
 from tldw import _version, alerts, worker
 from tldw.app import _renewal_loop, create_app, renewal_delay
+from tldw.async_queue import AsyncQueueStore
 from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.feed import VideoEntry
@@ -892,10 +894,10 @@ def _queue_video_failure(store: QueueStore) -> None:
     assert store.next_failure_alert() is not None
 
 
-async def _wait_for_alert_acknowledgement(store: QueueStore) -> None:
+async def _wait_for_alert_acknowledgement(store: AsyncQueueStore) -> None:
     """Wait for the sender to persist the Discord acknowledgement."""
     async with asyncio.timeout(2):
-        while store.next_failure_alert() is not None:
+        while await store.run(QueueStore.next_failure_alert) is not None:
             await asyncio.sleep(0.01)
 
 
@@ -933,11 +935,11 @@ async def test_lifespan_delivers_alert_while_video_worker_waits_for_download(
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(download_started.wait(), timeout=2)
         store = app.state.queue
-        _queue_video_failure(store)
+        await store.run(_queue_video_failure)
         await _wait_for_alert_acknowledgement(store)
 
         assert not download_finished.is_set()
-        assert store.counts()["pending"] == 1
+        assert (await store.run(QueueStore.counts))["pending"] == 1
         assert len(requests) == 1
         request = requests[0]
         assert request.method == "POST"
@@ -998,7 +1000,7 @@ async def test_lifespan_awaits_cancelled_alert_before_closing_resources(
             # A mere cancel() must not let the lifespan race past async cleanup.
             await asyncio.sleep(0)
             assert not app.state.http_client.is_closed
-            assert app.state.queue.next_failure_alert() is not None
+            assert await app.state.queue.run(QueueStore.next_failure_alert) is not None
             request_cleaned_up.set()
 
     app = create_app(settings, transport=httpx2.MockTransport(hold_alert))
@@ -1012,7 +1014,7 @@ async def test_lifespan_awaits_cancelled_alert_before_closing_resources(
     assert request_cleaned_up.is_set()
     assert app.state.http_client.is_closed
     with pytest.raises(RuntimeError, match="queue store is closed"):
-        app.state.queue.next_failure_alert()
+        await app.state.queue.run(QueueStore.next_failure_alert)
     with closing(open_store(settings.queue_file)) as store:
         alert = store.next_failure_alert()
         assert alert is not None and alert.video_id == "failed-video"
@@ -1081,20 +1083,15 @@ def test_lifespan_cancels_transcript_task_on_shutdown(tmp_path: Path) -> None:
     assert app.state.transcript_task.cancelled() is True
 
 
-def test_lifespan_closes_queue_on_shutdown(tmp_path: Path) -> None:
+async def test_lifespan_closes_queue_on_shutdown(tmp_path: Path) -> None:
     """The lifespan closes the queue store on shutdown."""
-    # Arrange
-    settings = make_settings(tmp_path)
-    app = create_app(settings)
+    app = create_app(make_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        store = app.state.queue
+        assert await store.run(QueueStore.counts) == {"pending": 0}
 
-    # Act
-    with TestClient(app):
-        assert app.state.queue is not None
-
-    # Assert
-    assert app.state.queue is not None
-    with pytest.raises(RuntimeError):
-        app.state.queue.enqueue(make_video_entry())
+    with pytest.raises(RuntimeError, match="queue store is closed"):
+        await store.run(QueueStore.enqueue, make_video_entry())
 
 
 def test_lifespan_survives_queue_store_open_failure(
@@ -1156,6 +1153,57 @@ def test_notify_enqueues_entries_into_queue_store(
         "Fixture Video One",
         "Fixture Video Two",
     }
+
+
+async def test_slow_delivery_awaits_queue_without_blocking_version(
+    tmp_path: Path, multi_entry_payload: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unrelated request can finish while the delivery waits for its batch."""
+    settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
+    app = create_app(settings)
+    loop = asyncio.get_running_loop()
+    enqueue_started = asyncio.Event()
+    release_enqueue = threading.Event()
+    original_enqueue = QueueStore.enqueue_many
+
+    def hold_enqueue(
+        store: QueueStore,
+        entries: Iterable[tuple[VideoEntry, str]],
+        *,
+        delay_seconds: float,
+    ) -> list[bool]:
+        """Hold a real enqueue until the test lets the SQLite thread proceed."""
+        loop.call_soon_threadsafe(enqueue_started.set)
+        if not release_enqueue.wait(timeout=5):
+            raise TimeoutError("enqueue was not released")
+        return original_enqueue(store, entries, delay_seconds=delay_seconds)
+
+    monkeypatch.setattr(QueueStore, "enqueue_many", hold_enqueue)
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+        asyncio.TaskGroup() as requests,
+    ):
+        delivery = requests.create_task(client.post(
+            "/pubsub/callback",
+            content=multi_entry_payload,
+            headers={"X-Hub-Signature": _sign(multi_entry_payload)},
+        ))
+        try:
+            async with asyncio.timeout(2):
+                await enqueue_started.wait()
+                version = await client.get("/version")
+            assert version.status_code == 200
+            assert not delivery.done()
+            assert not app.state.transcript_wakeup.is_set()
+        finally:
+            release_enqueue.set()
+
+        assert (await delivery).status_code == 200
+        assert app.state.transcript_wakeup.is_set()
+        assert (await client.get("/queue")).json() == {"pending": 2}
 
 
 @pytest.mark.parametrize("trigger", ["idle", "going-idle", "poll"])
@@ -1259,34 +1307,31 @@ def test_notify_enqueue_failure_still_returns_200(
     multi_entry_payload: bytes,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A queue failure is logged and acknowledged without signaling work."""
-    # Arrange
+    """A failure on the second entry rolls back both, but still gets a 200."""
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
     headers = {"X-Hub-Signature": _sign(multi_entry_payload)}
 
-    def _boom(entry: VideoEntry, **kwargs: object) -> bool:
-        """Simulate an enqueue that cannot commit its row."""
-        raise RuntimeError("queue is down")
-
-    # Act
     with TestClient(app) as client:
-        monkeypatch.setattr(app.state.queue, "enqueue", _boom)
+        with closing(sqlite3.connect(settings.queue_file)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER reject_second BEFORE INSERT ON videos "
+                "WHEN NEW.video_id = 'v_Fixture2AAAAA' "
+                "BEGIN SELECT RAISE(ABORT, 'second insert failed'); END"
+            )
         with caplog.at_level(logging.ERROR):
             response = client.post(
                 "/pubsub/callback", content=multi_entry_payload, headers=headers
             )
         assert not app.state.transcript_wakeup.is_set()
+        assert client.get("/queue").json() == {"pending": 0}
 
-    # Assert
     assert response.status_code == 200
-    assert "Fixture Video One" in capsys.readouterr().out
-    assert any(
-        record.levelno == logging.ERROR and "v_Fixture1AAAAA" in record.getMessage()
-        for record in caplog.records
-    )
+    out = capsys.readouterr().out
+    assert "Fixture Video One" in out
+    assert "Fixture Video Two" in out
+    assert "queue enqueue failed for delivery: entries=2" in caplog.text
 
 
 def test_notify_does_not_enqueue_when_store_unavailable(
@@ -1450,19 +1495,15 @@ def test_notify_without_store_prints_every_delivery(
 def test_queue_endpoint_returns_counts_json(tmp_path: Path) -> None:
     """GET /queue reports counts grouped by state."""
     # Arrange
-    settings = make_settings(
-        tmp_path,
-        discord_webhook_url="https://discord.com/api/webhooks/x/y",
-        audio_dir=tmp_path / "audio",
-        openai_api_key="sk-test",
-    )
+    settings = make_settings(tmp_path)
     app = create_app(settings)
+    with closing(open_store(settings.queue_file)) as store:
+        store.enqueue(make_video_entry("v_a"))
+        store.enqueue(make_video_entry("v_b"))
+        store.mark_terminal("v_a", TerminalState.DONE)
 
     # Act
     with TestClient(app) as client:
-        app.state.queue.enqueue(make_video_entry("v_a"))
-        app.state.queue.enqueue(make_video_entry("v_b"))
-        app.state.queue.mark_terminal("v_a", TerminalState.DONE)
         response = client.get("/queue")
 
     # Assert
@@ -1891,7 +1932,7 @@ def test_notify_without_channel_config_enqueues_every_entry(
         pytest.param(None, id="unreadable-directory"),
     ],
 )
-def test_notify_unreadable_channel_config_delivers_unfiltered_and_returns_200(
+async def test_notify_unreadable_channel_config_delivers_unfiltered_and_returns_200(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
@@ -1910,17 +1951,21 @@ def test_notify_unreadable_channel_config_delivers_unfiltered_and_returns_200(
     # The lifespan resolves channels at startup and would refuse to start on a
     # bad file, so skip it and attach a store by hand. This exercises the
     # runtime guard in notify, which re-reads the file on every delivery.
-    store = open_store(settings.queue_file)
+    store = await AsyncQueueStore.open(settings.queue_file)
     app.state.queue = store
     payload = _delivery_payload(
         [("v_Bad0000001", _CHANNEL_1), ("v_Bad0000002", _REMOVED_CHANNEL)]
     )
 
     # Act
-    client = TestClient(app)
-    with caplog.at_level(logging.ERROR):
-        response = client.post("/pubsub/callback", content=payload)
-    store.close()
+    try:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            with caplog.at_level(logging.ERROR):
+                response = await client.post("/pubsub/callback", content=payload)
+    finally:
+        await store.close()
 
     # Assert
     assert response.status_code == 200

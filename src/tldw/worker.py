@@ -45,6 +45,7 @@ from pydantic import BaseModel
 # Load the OpenAI client stack only when needed for transcription.
 lazy import openai
 
+from tldw.async_queue import AsyncQueueStore
 from tldw.audio import (
     CompressError,
     DownloadResult,
@@ -68,6 +69,7 @@ from tldw.topics import TopicRegistry
 
 __all__ = ["transcript_loop"]
 
+# Logger for the serial queue drain and per-video pipeline stages.
 logger = logging.getLogger(__name__)
 
 # Maximum idle wait between SQLite checks, even without a callback signal.
@@ -84,8 +86,11 @@ DEFAULT_MAX_LLM_ATTEMPTS: int = 3
 # are left open (``...``) because the real implementations use keyword-only
 # arguments; tests inject callables with the same shape.
 SleepFn = Callable[[float], Awaitable[None]]
+"""Asynchronous idle or pacing wait, in seconds."""
 SendFn = Callable[..., Awaitable[None]]
+"""Asynchronous plain-message delivery seam."""
 SendEmbedsFn = Callable[..., Awaitable[None]]
+"""Asynchronous Discord embed delivery seam."""
 AnalyzeFn = Callable[[str, str, str], Awaitable[BaseModel]]
 """Signature: (rendered_transcript, video_id, title) -> BaseModel."""
 DownloadAudioFn = Callable[..., Awaitable[DownloadResult]]
@@ -121,6 +126,7 @@ def _default_transcribe_factory(settings: Settings) -> TranscribeFn:
         title: str | None = None,
         channel_name: str | None = None,
     ) -> str:
+        """Transcribe with the configured provider and per-video prompt."""
         prompt = build_prompt(title=title, channel_name=channel_name)
         return await transcribe(
             path,
@@ -137,7 +143,7 @@ def _default_transcribe_factory(settings: Settings) -> TranscribeFn:
 
 async def transcript_loop(
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     *,
     sleep: SleepFn = asyncio.sleep,
@@ -198,8 +204,19 @@ async def transcript_loop(
     )
 
 
+def _select_pending(
+    store: QueueStore, topic_ids: tuple[str, ...]
+) -> tuple[float, float | None, QueueRecord | None]:
+    """Read the circuit and choose eligible work in one serialized operation."""
+    now = time.time()
+    cooldown_until = store.read_circuit().blocked_until
+    cooling_down = now < cooldown_until
+    record = store.next_pending(topic_ids=topic_ids, cached_only=cooling_down)
+    return now, cooldown_until if cooling_down else None, record
+
+
 async def _run_loop(
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     settings: Settings,
     *,
@@ -229,20 +246,16 @@ async def _run_loop(
 
     while True:
         if wakeup is not None:
-            # SQLite covers all earlier signals. Keep any signal after this
-            # point, before or during the idle wait.
+            # Clear before submitting the lookup so signals arriving from
+            # that point through the idle wait are not lost.
             wakeup.clear()
         try:
-            now = time.time()
-            cooldown_until = store.read_circuit().blocked_until
-            cooling_down = now < cooldown_until
-            record = store.next_pending(topic_ids=drainable, cached_only=cooling_down)
+            now, next_check_at, record = await store.run(_select_pending, drainable)
         except Exception:
             logger.exception("queue lookup raised")
             await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
             continue
 
-        next_check_at = cooldown_until if cooling_down else None
         if record is not None and record.next_attempt_at > now:
             if next_check_at is None or record.next_attempt_at < next_check_at:
                 next_check_at = record.next_attempt_at
@@ -309,14 +322,6 @@ async def _run_loop(
                     record.topic_id,
                     type(exc).__name__,
                 )
-                record_failure(
-                    settings,
-                    store,
-                    record,
-                    "processing",
-                    "Video processing failed.",
-                    True,
-                )
         if record is not None:
             await sleep(DEFAULT_RECORD_PACING)
             continue
@@ -355,10 +360,30 @@ def first_lines(text: str, n: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _record_terminal_failure(
+    store: QueueStore,
+    settings: Settings,
+    record: QueueRecord,
+    stage: str,
+    reason: str,
+    state: TerminalState,
+    *,
+    detail: str | None,
+    now: float,
+) -> None:
+    """Record the alert and outcome without an alert lookup between them.
+
+    Alert persistence remains best effort: an outbox failure must not stop
+    the video from reaching its terminal state.
+    """
+    record_failure(store, settings, record, stage, reason, False, now)
+    store.mark_terminal(record.video_id, state, detail=detail)
+
+
 async def _process_record_audio(
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     *,
     download_audio: DownloadAudioFn,
@@ -401,19 +426,15 @@ async def _process_record_audio(
     # 48 hour give-up. Measured from enqueued_at, not the video's publish time:
     # the cutoff is about how long we have been trying, not how old the video is.
     if now - record.enqueued_at > settings.giveup_seconds:
-        record_failure(
+        await store.run(
+            _record_terminal_failure,
             settings,
-            store,
             record,
             "processing",
             "Video processing exceeded the retry window.",
-            False,
-            now,
-        )
-        store.mark_terminal(
-            record.video_id,
             TerminalState.GIVE_UP_NEVER,
             detail=f"no transcript after {settings.giveup_seconds}s",
+            now=now,
         )
         return
 
@@ -426,22 +447,15 @@ async def _process_record_audio(
             text = txt_path.read_text(encoding="utf-8")
         except OSError:
             logger.exception("cached transcript unreadable for %s", record.video_id)
-            record_failure(
-                settings,
-                store,
-                record,
-                "transcription",
-                "Cached transcript could not be read.",
-                True,
-                now,
-            )
             delay = backoff_delay(
                 record.attempts + 1,
                 base=settings.poll_base_seconds,
                 cap=settings.poll_cap_seconds,
                 jitter=0.0,
             )
-            store.reschedule(record.video_id, next_attempt_at=now + delay)
+            await store.run(
+                QueueStore.reschedule, record.video_id, next_attempt_at=now + delay
+            )
             return
         logger.info(
             "using cached transcript: video=%s path=%s", record.video_id, txt_path
@@ -473,7 +487,7 @@ async def _process_record_audio(
                     cached,
                 )
                 try:
-                    store.clear_audio_path(record.video_id)
+                    await store.run(QueueStore.clear_audio_path, record.video_id)
                 except Exception:
                     logger.exception(
                         "failed to clear stale audio_path for %s",
@@ -491,7 +505,9 @@ async def _process_record_audio(
             if compressed is None:
                 return
             # Persist before transcribing so a crash resumes at transcribe.
-            store.reschedule(record.video_id, audio_path=str(compressed))
+            await store.run(
+                QueueStore.reschedule, record.video_id, audio_path=str(compressed)
+            )
         transcribed = await _transcribe_stage(
             compressed, record, settings, store, transcribe=transcribe, now=now
         )
@@ -513,10 +529,18 @@ async def _process_record_audio(
     )
 
 
+def _mark_download_attempt(store: QueueStore, video_id: str, now: float) -> bool:
+    """Check the circuit and count a permitted attempt without interleaving."""
+    if blocked(store, now):
+        return False
+    store.mark_attempt(video_id, now=now)
+    return True
+
+
 async def _download_stage(
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     *,
     download_audio: DownloadAudioFn,
     now: float,
@@ -529,9 +553,8 @@ async def _download_stage(
     still records the attempt. Access challenges reset the HTTP 429 streak.
     """
     # A stale audio pointer may have admitted this record as cached work.
-    if blocked(store, now):
+    if not await store.run(_mark_download_attempt, record.video_id, now):
         return None
-    store.mark_attempt(record.video_id, now=now)
     try:
         result = await download_audio(
             record.url,
@@ -543,16 +566,13 @@ async def _download_stage(
     except Exception:
         now = time.time()
         logger.exception("audio download raised for %s", record.video_id)
-        record_failure(
-            settings, store, record, "download", "Audio download failed.", True, now
-        )
         delay = backoff_delay(
             record.attempts + 1,
             base=settings.poll_base_seconds,
             cap=settings.poll_cap_seconds,
             jitter=0.0,
         )
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
 
     if result.state is ProbeState.READY:
@@ -560,24 +580,17 @@ async def _download_stage(
             # A READY result without a path should not happen. Reschedule with
             # backoff rather than leaving the record immediately due again.
             logger.info("audio ready: video=%s path=None", record.video_id)
-            record_failure(
-                settings,
-                store,
-                record,
-                "download",
-                "Audio download returned no file path.",
-                True,
-                now,
-            )
             delay = backoff_delay(
                 record.attempts + 1,
                 base=settings.poll_base_seconds,
                 cap=settings.poll_cap_seconds,
                 jitter=0.0,
             )
-            store.reschedule(record.video_id, next_attempt_at=now + delay)
+            await store.run(
+                QueueStore.reschedule, record.video_id, next_attempt_at=now + delay
+            )
             return None
-        store.reset_circuit(now=time.time())
+        await store.run(QueueStore.reset_circuit, now=time.time())
         path = Path(result.path)
         try:
             size = path.stat().st_size
@@ -595,18 +608,15 @@ async def _download_stage(
         ProbeState.RATE_LIMITED, ProbeState.AUTH_REQUIRED, ProbeState.FORBIDDEN
     ):
         failed_at = time.time()
-        deadline = access_failure(
-            store, result.state, record.video_id,
+        deadline = await store.run(
+            access_failure, result.state, record.video_id,
             topic_id=record.topic_id if settings.discord_alert_user_id else None,
             now=failed_at, settings=settings,
         )
         if deadline is None:
-            record_failure(
-                settings, store, record, "download",
-                "Audio download failed with HTTP 403.", True, failed_at,
-            )
             deadline = failed_at + settings.youtube_forbidden_cooldown_seconds
-        store.reschedule(
+        await store.run(
+            QueueStore.reschedule,
             record.video_id,
             next_attempt_at=deadline,
             rate_limit_streak=0,
@@ -614,25 +624,22 @@ async def _download_stage(
         return None
 
     if result.state is ProbeState.UNAVAILABLE:
-        record_failure(
+        await store.run(
+            _record_terminal_failure,
             settings,
-            store,
             record,
             "download",
             "Video audio is unavailable.",
-            False,
-            now,
-        )
-        store.mark_terminal(
-            record.video_id,
             TerminalState.GIVE_UP_UNAVAILABLE,
             detail=result.detail,
+            now=now,
         )
         return None
 
     if result.state is ProbeState.SKIPPED_LIVE:
-        store.mark_terminal(
-            record.video_id, TerminalState.SKIPPED_LIVE, detail=result.detail
+        await store.run(
+            QueueStore.mark_terminal,
+            record.video_id, TerminalState.SKIPPED_LIVE, detail=result.detail,
         )
         logger.info("live event skipped: video=%s", record.video_id)
         return None
@@ -641,16 +648,14 @@ async def _download_stage(
     if result.state is ProbeState.TIMEOUT:
         now = time.time()
         logger.warning("Audio download timed out: video=%s", record.video_id)
-        record_failure(
-            settings, store, record, "download", "Audio download timed out.", True, now
-        )
     delay = backoff_delay(
         record.attempts + 1,
         base=settings.poll_base_seconds,
         cap=settings.poll_cap_seconds,
         jitter=0.0,
     )
-    store.reschedule(
+    await store.run(
+        QueueStore.reschedule,
         record.video_id,
         next_attempt_at=now + delay,
         rate_limit_streak=0,
@@ -663,7 +668,7 @@ async def _compress_stage(
     raw: Path,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     *,
     compress_audio: CompressAudioFn,
     now: float,
@@ -692,22 +697,13 @@ async def _compress_stage(
         )
     except CompressError:
         logger.exception("compress failed for %s", record.video_id)
-        record_failure(
-            settings,
-            store,
-            record,
-            "compression",
-            "Audio compression failed.",
-            True,
-            now,
-        )
         delay = backoff_delay(
             record.attempts + 1,
             base=300.0,
             cap=settings.poll_cap_seconds,
             jitter=0.0,
         )
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
     # Best effort: a failed unlink must not fail the record; the compressed
     # file is the artifact that matters from here on.
@@ -722,7 +718,7 @@ async def _transcribe_stage(
     compressed: Path,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     *,
     transcribe: TranscribeFn,
     now: float,
@@ -764,11 +760,17 @@ async def _transcribe_stage(
             exc.error_code,
             exc.reason,
         )
-        record_failure(settings, store, record, "transcription", reason, retrying, now)
         if not retrying:
             # Retrying cannot fix a permanent local or client error.
-            store.mark_terminal(
-                record.video_id, TerminalState.GIVE_UP_AUDIO, detail=reason
+            await store.run(
+                _record_terminal_failure,
+                settings,
+                record,
+                "transcription",
+                reason,
+                TerminalState.GIVE_UP_AUDIO,
+                detail=reason,
+                now=now,
             )
             return None
         # 429 and 5xx are transient; fall through to the backoff reschedule.
@@ -778,7 +780,7 @@ async def _transcribe_stage(
             cap=settings.poll_cap_seconds,
             jitter=0.0,
         )
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
     except (
         openai.RateLimitError,
@@ -790,59 +792,37 @@ async def _transcribe_stage(
         logger.warning(
             "transcription retryable for %s: %s", record.video_id, type(exc).__name__
         )
-        record_failure(
-            settings,
-            store,
-            record,
-            "transcription",
-            "Transcription request failed.",
-            True,
-            now,
-        )
         delay = backoff_delay(
             record.attempts + 1,
             base=settings.poll_base_seconds,
             cap=settings.poll_cap_seconds,
             jitter=0.0,
         )
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
     except openai.APIError:
-        record_failure(
+        await store.run(
+            _record_terminal_failure,
             settings,
-            store,
             record,
             "transcription",
             "Transcription API failed.",
-            False,
-            now,
-        )
-        store.mark_terminal(
-            record.video_id,
             TerminalState.GIVE_UP_AUDIO,
             detail="Transcription API failed.",
+            now=now,
         )
         return None
     except Exception as exc:
         logger.warning(
             "transcription raised for %s: %s", record.video_id, type(exc).__name__
         )
-        record_failure(
-            settings,
-            store,
-            record,
-            "transcription",
-            "Transcription failed unexpectedly.",
-            True,
-            now,
-        )
         delay = backoff_delay(
             record.attempts + 1,
             base=settings.poll_base_seconds,
             cap=settings.poll_cap_seconds,
             jitter=0.0,
         )
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
 
     txt_path = settings.transcript_dir / f"{record.video_id}.txt"
@@ -853,7 +833,8 @@ async def _transcribe_stage(
         compressed.unlink(missing_ok=True)
     except OSError:
         logger.warning("could not delete compressed audio %s", compressed)
-    store.reschedule(
+    await store.run(
+        QueueStore.reschedule,
         record.video_id,
         next_attempt_at=now + DEFAULT_RECORD_PACING,
         transcript_path=str(txt_path),
@@ -880,7 +861,7 @@ async def _llm_and_send_stage(
     text: str,
     record: QueueRecord,
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     *,
     analyze: AnalyzeFn | None,
@@ -916,7 +897,9 @@ async def _llm_and_send_stage(
             record.video_id,
             time.monotonic() - _t0,
         )
-        store.mark_terminal(record.video_id, TerminalState.DONE, detail=detail)
+        await store.run(
+            QueueStore.mark_terminal, record.video_id, TerminalState.DONE, detail=detail
+        )
 
     async def _send_llm_error(line: str) -> None:
         """Finalize the video with one queued alert or a plain notice."""
@@ -926,8 +909,9 @@ async def _llm_and_send_stage(
         else:
             message = format_message(record.title, record.channel_name, record.url, [line])
             await send(client, settings.discord_webhook_url, message)
-        store.mark_terminal(
-            record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert
+        await store.run(
+            QueueStore.mark_terminal,
+            record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert,
         )
 
     try:
@@ -957,7 +941,7 @@ async def _llm_and_send_stage(
                 len(text),
             )
             # 🧭 Persist the call count before the call, so a crash mid-call still counts.
-            store.mark_llm_attempt(record.video_id)
+            await store.run(QueueStore.mark_llm_attempt, record.video_id)
             attempt = record.llm_attempts + 1
             _llm_t0 = time.monotonic()
             try:
@@ -980,7 +964,9 @@ async def _llm_and_send_stage(
                         cap=settings.poll_cap_seconds,
                         jitter=0.0,
                     )
-                    store.reschedule(record.video_id, next_attempt_at=now + delay)
+                    await store.run(
+                        QueueStore.reschedule, record.video_id, next_attempt_at=now + delay
+                    )
                     return
                 logger.warning(
                     "LLM call failed for %s with %s on the last attempt; posting notice",
@@ -1023,7 +1009,8 @@ async def _llm_and_send_stage(
                 record.video_id,
                 time.monotonic() - _discord_t0,
             )
-            store.mark_terminal(
+            await store.run(
+                QueueStore.mark_terminal,
                 record.video_id,
                 TerminalState.DONE,
                 detail="llm_embeds",
@@ -1032,15 +1019,6 @@ async def _llm_and_send_stage(
         await _send_plain(detail=None)
     except Exception as exc:
         logger.warning("send raised for %s: %s", record.video_id, type(exc).__name__)
-        record_failure(
-            settings,
-            store,
-            record,
-            "delivery",
-            "Final summary processing failed.",
-            True,
-            now,
-        )
         delay = backoff_delay(
             record.attempts + 1,
             base=300.0,
@@ -1049,5 +1027,5 @@ async def _llm_and_send_stage(
         )
         # A send failure is not a download, so it must not bump attempts. The
         # cached transcript_path means the retry will not re-download audio.
-        store.reschedule(record.video_id, next_attempt_at=now + delay)
+        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return

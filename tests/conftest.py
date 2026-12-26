@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
 
+from tldw.async_queue import AsyncQueueStore
 from tldw.queue import QueueStore, open_store
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -121,6 +122,18 @@ def queue_store(tmp_path: Path) -> Iterator[QueueStore]:
         yield store
     finally:
         store.close()
+
+
+@pytest.fixture
+async def async_queue_store(
+    tmp_path: Path, queue_store: QueueStore
+) -> AsyncIterator[AsyncQueueStore]:
+    """Open the worker's connection to the same database as ``queue_store``."""
+    store = await AsyncQueueStore.open(tmp_path / "queue.sqlite3")
+    try:
+        yield store
+    finally:
+        await store.close()
 
 
 # Environment variables the Settings model reads. Cleared before every test so a

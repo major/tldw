@@ -2,9 +2,9 @@
 
 Every I/O seam is injected: a fake download, compress, and transcribe (none of
 which should run for a cached transcript), a fake plain ``send``, a fake
-``send_embeds``, and a fake ``analyze``. The queue is a real ``QueueStore`` on a
-``tmp_path`` database so the terminal-state and detail assertions read real
-persisted rows. No test touches the network or waits on a real sleep.
+``send_embeds``, and a fake ``analyze``. The async worker and the sync assertions
+use separate connections to the same temporary queue database. No test touches
+the network or waits on a real sleep.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from helpers import (
     make_video_entry,
     read_queue_row,
 )
+from tldw.async_queue import AsyncQueueStore
 from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.llm import Takeaways
@@ -33,6 +34,7 @@ from tldw.opencode import InvalidOpenCodeReply, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore
 from tldw.worker import DEFAULT_MAX_LLM_ATTEMPTS, _process_record_audio
 
+# Identifier shared by the cached-transcript test records.
 _VIDEO_ID = "dQw4w9WgXcQ"
 # make_video_entry defaults to this title and channel, so the header assertion
 # checks that the worker passes record.title through to the builder.
@@ -92,12 +94,14 @@ class CountingSend:
     """Plain-send fake that counts calls and records the message bodies."""
 
     def __init__(self) -> None:
+        """Start with no recorded messages."""
         self.calls = 0
         self.contents: list[str] = []
 
     async def __call__(
         self, client: object, url: str, content: str, **kwargs: object
     ) -> None:
+        """Capture a plain message without contacting Discord."""
         self.calls += 1
         self.contents.append(content)
 
@@ -106,12 +110,14 @@ class CountingSendEmbeds:
     """Embed-send fake that counts calls and records the embed lists."""
 
     def __init__(self) -> None:
+        """Start with no recorded embed payloads."""
         self.calls = 0
         self.embeds: list[list[dict[str, Any]]] = []
 
     async def __call__(
         self, client: object, url: str, embeds: list[dict[str, Any]], **kwargs: object
     ) -> None:
+        """Capture an embed payload without contacting Discord."""
         self.calls += 1
         self.embeds.append(embeds)
 
@@ -125,11 +131,13 @@ class FakeAnalyze:
         result: Takeaways | None = None,
         raises: BaseException | None = None,
     ) -> None:
+        """Configure the result or failure returned by analysis."""
         self.calls = 0
         self.result = result
         self.raises = raises
 
     async def __call__(self, rendered: str, video_id: str, title: str) -> Takeaways:
+        """Count the analysis request and produce the configured outcome."""
         self.calls += 1
         if self.raises is not None:
             raise self.raises
@@ -147,21 +155,26 @@ async def _run(
     sender: CountingSend,
     embeds_sender: CountingSendEmbeds,
 ) -> None:
-    """Drive _process_record_audio for one cached-transcript record."""
+    """Drive a cached-transcript record on a separate connection to the test DB."""
     record = _fetch(queue_store, now)
-    await _process_record_audio(
-        record,
-        settings,
-        queue_store,
-        httpx2.AsyncClient(),
-        download_audio=_download_should_not_run,
-        compress_audio=_compress_should_not_run,
-        transcribe=_transcribe_should_not_run,
-        analyze=analyze,
-        send=sender,
-        send_embeds=embeds_sender,
-        now=now,
-    )
+    store = await AsyncQueueStore.open(tmp_path / "queue.sqlite3")
+    try:
+        async with httpx2.AsyncClient() as client:
+            await _process_record_audio(
+                record,
+                settings,
+                store,
+                client,
+                download_audio=_download_should_not_run,
+                compress_audio=_compress_should_not_run,
+                transcribe=_transcribe_should_not_run,
+                analyze=analyze,
+                send=sender,
+                send_embeds=embeds_sender,
+                now=now,
+            )
+    finally:
+        await store.close()
 
 
 # ---------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 """Tests for the worker's audio backend pipeline.
 
 Every I/O seam is injected: a fake download, a fake compress, a fake transcribe,
-a fake analyze, fake sends, and a fake sleep. The queue is a real ``QueueStore``
-on a ``tmp_path`` database so terminal-state, schedule, and artifact assertions
-read real persisted rows. No test touches the network or waits on a real sleep.
+a fake analyze, fake sends, and a fake sleep. The async worker and the sync
+assertions use separate connections to the same temporary queue database.
+No test touches the network or waits on a real sleep.
 ``_process_record_audio`` is tested directly for the per-record state machine,
 and ``transcript_loop`` is tested for debounce, retry, and cooldown deadlines.
 """
@@ -30,6 +30,7 @@ from helpers import (
     read_queue_row,
 )
 from tldw import worker
+from tldw.async_queue import AsyncQueueStore
 from tldw.audio import CompressError, DownloadResult, ProbeState, classify_error
 from tldw.config import Settings
 from tldw.llm import Takeaways
@@ -43,6 +44,7 @@ from tldw.worker import (
     transcript_loop,
 )
 
+# Default identifier for videos enqueued by the pipeline tests.
 _VIDEO_ID = "dQw4w9WgXcQ"
 
 
@@ -101,6 +103,7 @@ class FakeDownload:
         *,
         order: list[str] | None = None,
     ) -> None:
+        """Initialize the canned results and argument tracking."""
         self._results = list(results)
         self.call_count = 0
         self.last_url: str | None = None
@@ -118,6 +121,7 @@ class FakeDownload:
         timeout_s: float,
         dest_dir: Path,
     ) -> DownloadResult:
+        """Capture the download arguments and return the next canned result."""
         self.call_count += 1
         self.last_url = url
         self.include_live = include_live
@@ -140,6 +144,7 @@ class FakeCompress:
         raises: Exception | None = None,
         order: list[str] | None = None,
     ) -> None:
+        """Configure the output-file behavior and optional compression error."""
         self.call_count = 0
         self.last_src: Path | None = None
         self.last_dst: Path | None = None
@@ -157,6 +162,7 @@ class FakeCompress:
         bitrate: str = "32k",
         timeout_s: float = 900.0,
     ) -> Path:
+        """Record the invocation and simulate compression or its failure."""
         self.call_count += 1
         self.last_src = src
         self.last_dst = dst
@@ -182,6 +188,7 @@ class FakeTranscribe:
         raises: Exception | None = None,
         order: list[str] | None = None,
     ) -> None:
+        """Set the canned transcripts or transcription error."""
         self.transcripts = (
             list(transcripts) if transcripts is not None else ["hello world"]
         )
@@ -191,6 +198,7 @@ class FakeTranscribe:
         self._order = order
 
     async def __call__(self, path: Path, **_kwargs: Any) -> str:
+        """Record the input path and return the next transcript or raise."""
         self.call_count += 1
         self.last_path = path
         if self._order is not None:
@@ -212,12 +220,14 @@ class FakeAnalyze:
         raises: BaseException | None = None,
         order: list[str] | None = None,
     ) -> None:
+        """Configure the analysis outcome and optional stage trace."""
         self.calls = 0
         self.result = result
         self.raises = raises
         self._order = order
 
     async def __call__(self, text: str, video_id: str, title: str) -> Takeaways:
+        """Count the analysis request and return its configured outcome."""
         self.calls += 1
         if self._order is not None:
             self._order.append("analyze")
@@ -231,6 +241,7 @@ class CountingSend:
     """Plain-send fake that counts calls and records the message bodies."""
 
     def __init__(self, *, order: list[str] | None = None) -> None:
+        """Start a fresh list of messages and optionally track stage order."""
         self.calls = 0
         self.contents: list[str] = []
         self._order = order
@@ -238,6 +249,7 @@ class CountingSend:
     async def __call__(
         self, client: object, url: str, content: str, **kwargs: object
     ) -> None:
+        """Capture a plain message without contacting Discord."""
         self.calls += 1
         self.contents.append(content)
         if self._order is not None:
@@ -248,6 +260,7 @@ class CountingSendEmbeds:
     """Embed-send fake that counts calls and records the embed lists."""
 
     def __init__(self, *, order: list[str] | None = None) -> None:
+        """Start a fresh list of embed payloads and optionally track stage order."""
         self.calls = 0
         self.embeds: list[list[dict[str, Any]]] = []
         self._order = order
@@ -259,6 +272,7 @@ class CountingSendEmbeds:
         embeds: list[dict[str, Any]],
         **kwargs: object,
     ) -> None:
+        """Capture an embed payload without contacting Discord."""
         self.calls += 1
         self.embeds.append(embeds)
         if self._order is not None:
@@ -282,21 +296,26 @@ async def _run_audio(
     sender: CountingSend,
     embeds_sender: CountingSendEmbeds,
 ) -> None:
-    """Drive _process_record_audio for the single pending record."""
+    """Drive the audio pipeline against a separate connection to the test DB."""
     record = _fetch(queue_store, now)
-    await _process_record_audio(
-        record,
-        settings,
-        queue_store,
-        httpx2.AsyncClient(),
-        download_audio=download,
-        compress_audio=compress,
-        transcribe=transcribe,
-        analyze=analyze,
-        send=sender,
-        send_embeds=embeds_sender,
-        now=now,
-    )
+    store = await AsyncQueueStore.open(settings.queue_file)
+    try:
+        async with httpx2.AsyncClient() as client:
+            await _process_record_audio(
+                record,
+                settings,
+                store,
+                client,
+                download_audio=download,
+                compress_audio=compress,
+                transcribe=transcribe,
+                analyze=analyze,
+                send=sender,
+                send_embeds=embeds_sender,
+                now=now,
+            )
+    finally:
+        await store.close()
 
 
 def _ready_raw(tmp_path: Path, name: str = "raw.webm") -> Path:
@@ -508,8 +527,9 @@ async def test_process_record_audio_skips_download_and_compress_when_transcript_
 
 
 async def test_shared_429_drains_only_cached_work_across_topics(
-    queue_store: QueueStore, tmp_path: Path
+    async_queue_store: AsyncQueueStore, queue_store: QueueStore, tmp_path: Path
 ) -> None:
+    """A rate limit on one topic blocks fresh downloads on every topic."""
     settings = make_settings(
         tmp_path, openai_api_key="sk-test", audio_dir=tmp_path,
         youtube_rate_limit_cooldown_seconds=123,
@@ -540,7 +560,7 @@ async def test_shared_429_drains_only_cached_work_across_topics(
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
             await transcript_loop(
-                settings, queue_store, client, registry=TopicRegistry(topics, {}),
+                settings, async_queue_store, client, registry=TopicRegistry(topics, {}),
                 sleep=counting_sleep(delays, cancel_after=6),
                 download_audio=download, transcribe=FakeTranscribe(transcripts=["fresh"]),
                 send=sender,
@@ -731,6 +751,7 @@ async def test_process_record_audio_unavailable_marks_give_up(
 async def test_timeout_does_not_block_next_video_or_later_success(
     queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A local timeout reschedules one video without pausing other videos."""
     settings = make_settings(
         tmp_path, audio_dir=tmp_path / "audio", download_timeout_seconds=120,
         poll_base_seconds=30, discord_webhook_url="https://discord.com/api/webhooks/x/y",
@@ -745,6 +766,7 @@ async def test_timeout_does_not_block_next_video_or_later_success(
     ])
 
     async def process(now: float) -> None:
+        """Run one due record at the given test clock time."""
         await _run_audio(
             queue_store, settings, now=now, download=download,
             compress=FakeCompress(creates=True), transcribe=FakeTranscribe(transcripts=["ok"]),
@@ -1189,7 +1211,8 @@ async def test_process_record_audio_uses_audio_settings_for_dest_dir_and_format(
     [(None, "https://discord.com/api/webhooks/x/y"), ("sk-test", None)],
 )
 async def test_transcript_loop_requires_configuration(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    async_queue_store: AsyncQueueStore, queue_store: QueueStore,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     openai_api_key: str | None, webhook: str | None,
 ) -> None:
     """The worker returns before work when either credential is missing."""
@@ -1212,14 +1235,15 @@ async def test_transcript_loop_requires_configuration(
     # never_sleep raises if the loop reaches a sleep, so a clean return proves
     # the guard fired before the loop started.
     async with httpx2.AsyncClient() as client:
-        await transcript_loop(settings, queue_store, client, sleep=never_sleep)
+        await transcript_loop(settings, async_queue_store, client, sleep=never_sleep)
 
     # Assert
     assert not (tmp_path / "audio").exists()
 
 
 async def test_transcript_loop_uses_real_compression(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async_queue_store: AsyncQueueStore, queue_store: QueueStore,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The loop forwards audio settings to the default compressor and finishes."""
     # Arrange
@@ -1253,7 +1277,7 @@ async def test_transcript_loop_uses_real_compression(
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
             await transcript_loop(
-                settings, queue_store, client, download_audio=download,
+                settings, async_queue_store, client, download_audio=download,
                 transcribe=FakeTranscribe(transcripts=["hello world"]),
                 analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
                 send=CountingSend(), send_embeds=embeds,
@@ -1279,7 +1303,8 @@ async def test_transcript_loop_uses_real_compression(
 
 
 async def test_transcript_loop_transcribes_without_opencode(
-    queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    async_queue_store: AsyncQueueStore, queue_store: QueueStore,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An OpenAI key still enables transcription and plain digest delivery."""
     settings = make_settings(
@@ -1307,7 +1332,7 @@ async def test_transcript_loop_transcribes_without_opencode(
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
             await transcript_loop(
-                settings, queue_store, client,
+                settings, async_queue_store, client,
                 download_audio=download, compress_audio=FakeCompress(creates=True),
                 send=sender, send_embeds=embeds, sleep=counting_sleep([], cancel_after=1),
             )
@@ -1324,6 +1349,7 @@ async def test_transcript_loop_transcribes_without_opencode(
 
 @pytest.mark.parametrize("stage", ["debounce", "retry", "cooldown"])
 async def test_transcript_loop_waits_until_next_eligible_deadline(
+    async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1368,7 +1394,8 @@ async def test_transcript_loop_waits_until_next_eligible_deadline(
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
             await transcript_loop(
-                settings, queue_store, client, sleep=advance_clock, download_audio=download
+                settings, async_queue_store, client, sleep=advance_clock,
+                download_audio=download,
             )
 
     assert download.call_count == 1

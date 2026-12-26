@@ -8,16 +8,15 @@ that lets a notification be accepted immediately and drained later by a
 background worker. Because the queue lives in SQLite, it survives a restart:
 a video enqueued before a crash is still there after the process comes back.
 
-Enqueue is idempotent. A video is keyed by ``video_id`` and inserted with
-``INSERT OR IGNORE``, so the hub delivering the same notification twice, or a
-renewal and a fresh notification racing, only ever produces one row. Records
-start with a terminal state of NULL, meaning "pending"; once the worker resolves
-a video it stamps a ``TerminalState`` so pending lookups stop returning it.
+Enqueue is idempotent. Inserts ignore conflicts on ``video_id``, so the hub
+delivering the same notification twice, or a renewal and a fresh notification
+racing, only ever produces one row. Records start with a terminal state of
+NULL, meaning "pending"; once the worker resolves a video it stamps a
+``TerminalState`` so pending lookups stop returning it.
 
-Threading rule: every method here runs on the event-loop thread only. The
-worker calls store methods before and after ``asyncio.to_thread(probe...)``,
-never from inside the thread. Each SQLite call is sub-millisecond, so no lock
-is used; confining all access to one thread is what keeps that safe.
+Each store belongs to the thread that opened it. Async code uses
+``tldw.async_queue.AsyncQueueStore`` to keep blocking SQLite work off the
+asyncio event loop.
 
 The database uses WAL journaling with ``synchronous=NORMAL``. WAL lets a reader
 and the writer proceed without blocking each other and makes commits crash safe,
@@ -32,7 +31,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -202,9 +201,8 @@ class YouTubeCircuit:
 class QueueStore:
     """SQLite-backed queue with WAL durability.
 
-    Threading rule: all calls happen on the event-loop thread only. The worker
-    calls store methods before/after asyncio.to_thread(probe...), never inside.
-    SQLite calls here are sub-millisecond; no lock is needed.
+    Open, use, and close each instance on the same thread. SQLite enforces
+    this affinity, so concurrent callers need a thread-confined adapter.
     """
 
     def __init__(self, path: Path) -> None:
@@ -212,9 +210,15 @@ class QueueStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
         self._closed = False
-        # check_same_thread=False documents that access is single-threaded by
-        # convention (see the class docstring), not that concurrent use is safe.
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(path))
+        try:
+            self._initialize_schema()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _initialize_schema(self) -> None:
+        """Configure the connection and bring existing queue files up to date."""
         # Row access by column name keeps the row -> dataclass mapping readable
         # and avoids depending on column order.
         self._conn.row_factory = sqlite3.Row
@@ -304,14 +308,44 @@ class QueueStore:
         than updated, which keeps the original enqueue time, attempt count,
         and schedule intact.
         """
+        return self.enqueue_many(
+            ((entry, topic_id),), now=now, delay_seconds=delay_seconds
+        )[0]
+
+    def enqueue_many(
+        self,
+        entries: Iterable[tuple[VideoEntry, str]],
+        *,
+        now: float | None = None,
+        delay_seconds: float = 0.0,
+    ) -> list[bool]:
+        """Insert a batch of ``(entry, topic_id)`` pairs in one transaction.
+
+        All rows share enqueue and initial due times. Each result corresponds
+        to an input in order: True for an insert, False for a previously seen
+        video ID (including earlier inserts in this batch). An exception rolls
+        back all inserts in the batch.
+        """
         self._ensure_open()
         if now is None:
             now = time.time()
+        due_at = now + delay_seconds
+        with self._conn:
+            return [
+                self._insert_video(entry, topic_id, now, due_at)
+                for entry, topic_id in entries
+            ]
+
+    def _insert_video(
+        self, entry: VideoEntry, topic_id: str, now: float, due_at: float
+    ) -> bool:
+        """Insert one video if absent, without committing the transaction."""
         cursor = self._conn.execute(
-            "INSERT OR IGNORE INTO videos "
+            "INSERT INTO videos "
             "(video_id, url, channel_id, channel_name, title, published, "
             " enqueued_at, attempts, next_attempt_at, topic_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
+            "ON CONFLICT(video_id) DO NOTHING",
             (
                 entry.video_id,
                 entry.url,
@@ -320,11 +354,10 @@ class QueueStore:
                 entry.title,
                 entry.published,
                 now,
-                now + delay_seconds,
+                due_at,
                 topic_id,
             ),
         )
-        self._conn.commit()
         return cursor.rowcount > 0
 
     def read_circuit(self) -> YouTubeCircuit:
@@ -713,8 +746,8 @@ class QueueStore:
         """Close the connection. Safe to call more than once."""
         if self._closed:
             return
-        self._closed = True
         self._conn.close()
+        self._closed = True
 
 
 def open_store(path: Path) -> QueueStore:

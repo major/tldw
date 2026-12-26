@@ -9,13 +9,17 @@ reachable through a terminal row that next_due intentionally skips.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from helpers import make_video_entry, read_queue_row
+from tldw.feed import VideoEntry
 from tldw.queue import (
     QueueStore,
     TerminalState,
@@ -118,6 +122,80 @@ def test_enqueue_returns_true_then_false_for_duplicate(tmp_path: Path) -> None:
     assert first is True
     assert second is False
     store.close()
+
+
+def test_enqueue_many_commits_ordered_results_with_shared_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Readers see only the full batch, and duplicate IDs keep their first route."""
+    path = tmp_path / "queue.sqlite3"
+    now = 100.0
+
+    def clock() -> float:
+        """Return a different time on each call so per-row timing cannot pass."""
+        nonlocal now
+        sampled = now
+        now += 1
+        return sampled
+
+    monkeypatch.setattr(time, "time", clock)
+    with closing(open_store(path)) as store, closing(sqlite3.connect(path)) as reader:
+        store.enqueue(make_video_entry("existing"), now=20, topic_id="original")
+        assert store.enqueue_many([], now=20) == []
+
+        def entries() -> Iterator[tuple[VideoEntry, str]]:
+            """Check that the first insert is still invisible during iteration."""
+            yield make_video_entry("first"), "news"
+            assert reader.execute("SELECT video_id FROM videos").fetchall() == [
+                ("existing",)
+            ]
+            yield make_video_entry("existing"), "ignored"
+            yield make_video_entry("first"), "ignored"
+            yield make_video_entry("second"), "sports"
+
+        assert store.enqueue_many(entries(), delay_seconds=30) == [
+            True, False, False, True
+        ]
+        assert now == 101
+        assert reader.execute(
+            "SELECT video_id, topic_id, enqueued_at, next_attempt_at "
+            "FROM videos ORDER BY video_id"
+        ).fetchall() == [
+            ("existing", "original", 20, 20),
+            ("first", "news", 100, 130),
+            ("second", "sports", 100, 130),
+        ]
+
+
+def test_enqueue_many_rolls_back_on_sql_error(tmp_path: Path) -> None:
+    """An insert failure leaves existing rows untouched and commits no prefix."""
+    path = tmp_path / "queue.sqlite3"
+    with closing(open_store(path)) as store, closing(sqlite3.connect(path)) as writer:
+        store.enqueue(make_video_entry("existing"), now=10)
+        writer.execute("CREATE UNIQUE INDEX unique_topic ON videos(topic_id)")
+        first = make_video_entry("first")
+        with pytest.raises(sqlite3.IntegrityError, match=r"UNIQUE.*videos\.topic_id"):
+            store.enqueue_many([(first, "news"), (make_video_entry("second"), "news")])
+
+        assert store.counts() == {"pending": 1}
+        assert store.enqueue(first, topic_id="news") is True
+        assert writer.execute(
+            "SELECT video_id FROM videos ORDER BY video_id"
+        ).fetchall() == [("existing",), ("first",)]
+
+
+def test_enqueue_many_rolls_back_on_iterable_error(tmp_path: Path) -> None:
+    """An input iterable that raises cannot leave a partial batch behind."""
+
+    def broken_entries() -> Iterator[tuple[VideoEntry, str]]:
+        """Raise after the first value has reached SQLite."""
+        yield make_video_entry("first"), "news"
+        raise ValueError("cannot read another entry")
+
+    with closing(open_store(tmp_path / "queue.sqlite3")) as store:
+        with pytest.raises(ValueError, match="cannot read another entry"):
+            store.enqueue_many(broken_entries())
+        assert store.counts() == {"pending": 0}
 
 
 def test_enqueue_persists_all_fields(tmp_path: Path) -> None:
@@ -683,6 +761,16 @@ def test_close_is_idempotent(tmp_path: Path) -> None:
     store.close()
 
 
+async def test_store_enforces_connection_thread_affinity(tmp_path: Path) -> None:
+    """A failed wrong-thread close must not mark the owning store closed."""
+    with closing(open_store(tmp_path / "queue.sqlite3")) as store:
+        with pytest.raises(sqlite3.ProgrammingError):
+            await asyncio.to_thread(store.counts)
+        with pytest.raises(sqlite3.ProgrammingError):
+            await asyncio.to_thread(store.close)
+        assert store.counts() == {"pending": 0}
+
+
 def test_operations_after_close_raise_runtime_error(tmp_path: Path) -> None:
     """Every public operation rejects use after close."""
     # Arrange
@@ -693,6 +781,8 @@ def test_operations_after_close_raise_runtime_error(tmp_path: Path) -> None:
     # Act / Assert
     with pytest.raises(RuntimeError):
         store.enqueue(make_video_entry("other"))
+    with pytest.raises(RuntimeError):
+        store.enqueue_many([])
     with pytest.raises(RuntimeError):
         store.next_due()
     with pytest.raises(RuntimeError):
@@ -714,6 +804,30 @@ def test_open_store_returns_queue_store(tmp_path: Path) -> None:
     # Assert
     assert isinstance(store, QueueStore)
     store.close()
+
+
+def test_open_store_closes_connection_if_schema_setup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure after sqlite3.connect still releases the partial store's connection."""
+    path = tmp_path / "corrupt.sqlite3"
+    path.write_bytes(b"not a SQLite database")
+    connect = sqlite3.connect
+    connections: list[sqlite3.Connection] = []
+
+    def capture_connection(database: str) -> sqlite3.Connection:
+        """Keep the actual connection available to check explicit cleanup."""
+        connection = connect(database)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", capture_connection)
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        open_store(path)
+
+    (connection,) = connections
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
 
 
 def test_enqueue_with_delay_pushes_next_attempt_at(tmp_path: Path) -> None:

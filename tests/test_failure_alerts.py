@@ -3,9 +3,11 @@
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Concatenate
 
 import httpx2
 import openai
@@ -13,6 +15,7 @@ import pytest
 
 from helpers import make_capturing_transport, make_settings, make_video_entry
 from tldw import alerts, worker
+from tldw.async_queue import AsyncQueueStore
 from tldw.audio import DownloadResult, ProbeState
 from tldw.config import Settings
 from tldw.queue import QueueStore, TerminalState
@@ -27,7 +30,18 @@ from test_worker_audio import (
     CountingSendEmbeds,
 )
 
+# Valid Discord snowflake used to enable alert delivery.
 USER = "559804419261071363"
+
+
+@asynccontextmanager
+async def _open_alert_store(path: Path) -> AsyncGenerator[AsyncQueueStore]:
+    """Open and close a threaded queue connection at a restart-test boundary."""
+    store = await AsyncQueueStore.open(path)
+    try:
+        yield store
+    finally:
+        await store.close()
 
 
 def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:
@@ -78,6 +92,7 @@ def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:
 )
 async def test_delayed_alert_reports_current_outcome(
     tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     state: TerminalState | None,
     detail: str | None,
@@ -98,7 +113,7 @@ async def test_delayed_alert_reports_current_outcome(
     transport = make_capturing_transport(requests, [httpx2.Response(204)])
     # Act
     async with httpx2.AsyncClient(transport=transport) as client:
-        assert await alerts.flush_failure_alert(settings, queue_store, client)
+        assert await alerts.flush_failure_alert(settings, async_queue_store, client)
     # Assert
     content = json.loads(requests[0].content)["content"]
     assert "1970-01-01 00:00:02 UTC" in content
@@ -130,24 +145,20 @@ async def test_circuit_alerts_survive_restart_and_precede_video_failures(
     requests: list[httpx2.Request] = []
     transport = make_capturing_transport(requests, default_status=204)
     async with httpx2.AsyncClient(transport=transport) as client:
-        store = QueueStore(path)
-        assert await alerts.flush_failure_alert(settings, store, client)
-        store.close()
-        store = QueueStore(path)
-        store.open_circuit(
-            blocked_until=2800, failure_count=2, reason="HTTP 429", now=1000,
-            topic_id="default",
-        )
-        store.reset_circuit(now=2800)
-        store.reset_circuit(now=2900)
-        store.close()
-        store = QueueStore(path)
-        assert await alerts.flush_failure_alert(settings, store, client)
-        assert await alerts.flush_failure_alert(settings, store, client)
-        store.close()
-        store = QueueStore(path)
-        assert await alerts.flush_failure_alert(settings, store, client) is None
-        store.close()
+        async with _open_alert_store(path) as async_store:
+            assert await alerts.flush_failure_alert(settings, async_store, client)
+        with closing(QueueStore(path)) as store:
+            store.open_circuit(
+                blocked_until=2800, failure_count=2, reason="HTTP 429", now=1000,
+                topic_id="default",
+            )
+            store.reset_circuit(now=2800)
+            store.reset_circuit(now=2900)
+        async with _open_alert_store(path) as async_store:
+            assert await alerts.flush_failure_alert(settings, async_store, client)
+            assert await alerts.flush_failure_alert(settings, async_store, client)
+        async with _open_alert_store(path) as async_store:
+            assert await alerts.flush_failure_alert(settings, async_store, client) is None
 
     pause, resume, failure = [json.loads(req.content)["content"] for req in requests]
     assert "YouTube downloads paused" in pause
@@ -162,7 +173,7 @@ async def test_circuit_alerts_survive_restart_and_precede_video_failures(
 
 
 async def test_circuit_alert_failure_isolated_to_original_topic(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """A broken webhook delays only its own alerts, not circuit recovery."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
@@ -187,15 +198,15 @@ async def test_circuit_alert_failure_isolated_to_original_topic(
     cooldowns: dict[str, float] = {}
     async with httpx2.AsyncClient(transport=transport) as client:
         assert not await alerts.flush_failure_alert(
-            settings, queue_store, client, registry=registry, cooldowns=cooldowns
+            settings, async_queue_store, client, registry=registry, cooldowns=cooldowns
         )
         assert queue_store.read_circuit() == paused
         assert await alerts.flush_failure_alert(
-            settings, queue_store, client, registry=registry, cooldowns=cooldowns
+            settings, async_queue_store, client, registry=registry, cooldowns=cooldowns
         )
         cooldowns.clear()
         assert await alerts.flush_failure_alert(
-            settings, queue_store, client, registry=registry
+            settings, async_queue_store, client, registry=registry
         )
         queue_store.open_circuit(
             blocked_until=2800, failure_count=2, reason="HTTP 429", now=1000,
@@ -203,7 +214,7 @@ async def test_circuit_alert_failure_isolated_to_original_topic(
         )
         queue_store.reset_circuit(now=2800)
         assert await alerts.flush_failure_alert(
-            settings, queue_store, client, registry=registry
+            settings, async_queue_store, client, registry=registry
         )
 
     assert [req.url.path for req in requests] == [
@@ -215,7 +226,7 @@ async def test_circuit_alert_failure_isolated_to_original_topic(
 
 
 async def test_cancelled_alert_delivery_remains_pending(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """Cancellation during HTTP delivery leaves the alert pending."""
     # Arrange
@@ -234,7 +245,7 @@ async def test_cancelled_alert_delivery_remains_pending(
     # Act
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(cancel)) as client:
         with pytest.raises(asyncio.CancelledError):
-            await alerts.flush_failure_alert(settings, queue_store, client)
+            await alerts.flush_failure_alert(settings, async_queue_store, client)
     # Assert
     assert queue_store.next_failure_alert() is not None
 
@@ -246,7 +257,7 @@ def test_existing_database_gains_empty_outbox(tmp_path: Path) -> None:
     store.enqueue(make_video_entry("old"), now=1)
     store.mark_terminal("old", TerminalState.GIVE_UP_AUDIO)
     store.close()
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TABLE failure_alerts")
     store = QueueStore(path)
     assert store.next_failure_alert() is None
@@ -316,10 +327,13 @@ async def test_reopen_removes_legacy_retrying_alerts_and_preserves_state(
         )
     requests: list[httpx2.Request] = []
     transport = make_capturing_transport(requests, default_status=204)
-    async with httpx2.AsyncClient(transport=transport) as client:
-        for _ in range(3):
-            assert await alerts.flush_failure_alert(settings, store, client)
     store.close()
+    async with (
+        _open_alert_store(path) as async_store,
+        httpx2.AsyncClient(transport=transport) as client,
+    ):
+        for _ in range(3):
+            assert await alerts.flush_failure_alert(settings, async_store, client)
 
     contents = [json.loads(request.content)["content"] for request in requests]
     assert len(contents) == 3
@@ -346,6 +360,7 @@ def test_alert_user_id_rejects_invalid_values(value: str) -> None:
 )
 async def test_transcription_failure_is_queued(
     tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     caplog: pytest.LogCaptureFixture,
     status: int,
@@ -362,7 +377,7 @@ async def test_transcription_failure_is_queued(
         tmp_path / "audio",
         record,
         settings,
-        queue_store,
+        async_queue_store,
         transcribe=FakeTranscribe(
             raises=TranscribeError("secret", status_code=status, error_code=code)
         ),
@@ -380,6 +395,44 @@ async def test_transcription_failure_is_queued(
         assert alert.retrying is False
 
 
+async def test_terminal_failure_alert_always_sees_terminal_disposition(
+    tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
+    queue_store: QueueStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An alert drain between worker operations cannot see a pending outcome."""
+    settings = make_settings(tmp_path, discord_alert_user_id=USER)
+    queue_store.enqueue(make_video_entry("video1"), now=1)
+    record = queue_store.next_due(now=1)
+    assert record is not None
+    run = async_queue_store.run
+
+    async def run_then_poll[**P, R](
+        operation: Callable[Concatenate[QueueStore, P], R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R:
+        """Give the alert drain a lookup between each pair of worker operations."""
+        result = await run(operation, *args, **kwargs)
+        alert = await run(QueueStore.next_failure_alert, topic_ids=("default",))
+        if alert is not None:
+            assert alert.current_terminal_state == TerminalState.GIVE_UP_AUDIO
+        return result
+
+    monkeypatch.setattr(async_queue_store, "run", run_then_poll)
+    await worker._transcribe_stage(
+        tmp_path / "audio",
+        record,
+        settings,
+        async_queue_store,
+        transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
+        now=1,
+    )
+    assert queue_store.next_failure_alert() is not None
+
+
 @pytest.mark.parametrize(
     ("category", "expected"),
     [
@@ -389,6 +442,7 @@ async def test_transcription_failure_is_queued(
 )
 async def test_transcription_reason_is_safe_in_alert_detail_and_log(
     tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     caplog: pytest.LogCaptureFixture,
     category: str,
@@ -408,7 +462,7 @@ async def test_transcription_reason_is_safe_in_alert_detail_and_log(
         tmp_path / "audio",
         record,
         settings,
-        queue_store,
+        async_queue_store,
         transcribe=FakeTranscribe(raises=error),
         now=1,
     )
@@ -426,7 +480,7 @@ async def test_transcription_reason_is_safe_in_alert_detail_and_log(
 
 
 async def test_fallback_api_error_never_persists_provider_text(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """The direct SDK error fallback stores a fixed terminal detail."""
     # Arrange
@@ -442,7 +496,7 @@ async def test_fallback_api_error_never_persists_provider_text(
         tmp_path / "audio",
         record,
         settings,
-        queue_store,
+        async_queue_store,
         transcribe=FakeTranscribe(raises=error),
         now=1,
     )
@@ -456,6 +510,7 @@ async def test_fallback_api_error_never_persists_provider_text(
 @pytest.mark.parametrize("permanent", [False, True])
 async def test_local_preparation_failure_disposition(
     tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     caplog: pytest.LogCaptureFixture,
     permanent: bool,
@@ -472,7 +527,7 @@ async def test_local_preparation_failure_disposition(
 
     # Act
     await worker._transcribe_stage(
-        tmp_path / "audio", record, settings, queue_store,
+        tmp_path / "audio", record, settings, async_queue_store,
         transcribe=FakeTranscribe(raises=error), now=1,
     )
 
@@ -492,7 +547,7 @@ async def test_local_preparation_failure_disposition(
 
 
 async def test_quota_alert_takes_precedence_over_safe_reason(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """Billing guidance wins over audio-specific guidance for permanent quota errors."""
     # Arrange
@@ -512,7 +567,7 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
         tmp_path / "audio",
         record,
         settings,
-        queue_store,
+        async_queue_store,
         transcribe=FakeTranscribe(raises=error),
         now=1,
     )
@@ -525,7 +580,7 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
 
 
 async def test_alert_loop_retries_legacy_webhook_after_cooldown(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """Keep a failed delivery pending during cooldown, then retry and mark sent."""
     settings = make_settings(
@@ -556,7 +611,7 @@ async def test_alert_loop_retries_legacy_webhook_after_cooldown(
 
     async with httpx2.AsyncClient(transport=transport) as client:
         with pytest.raises(asyncio.CancelledError):
-            await alerts.alert_loop(settings, queue_store, client, sleep=advance)
+            await alerts.alert_loop(settings, async_queue_store, client, sleep=advance)
 
     assert waits == [60.0, alerts.ALERT_POLL_SECONDS]
     assert queue_store.next_failure_alert() is None
@@ -569,7 +624,7 @@ async def test_alert_loop_retries_legacy_webhook_after_cooldown(
 
 
 async def test_not_ready_and_old_terminal_are_silent(
-    tmp_path: Path, queue_store: QueueStore
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """Normal waiting and historical terminal records do not create alerts."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER, audio_dir=tmp_path)
@@ -581,7 +636,7 @@ async def test_not_ready_and_old_terminal_are_silent(
     await worker._download_stage(
         record,
         settings,
-        queue_store,
+        async_queue_store,
         download_audio=FakeDownload(
             [DownloadResult(state=ProbeState.NOT_READY, path=None, detail=None)]
         ),
@@ -591,7 +646,7 @@ async def test_not_ready_and_old_terminal_are_silent(
 
 
 async def test_outbox_failure_does_not_change_video_outcome(
-    tmp_path: Path, queue_store: QueueStore, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
     """A broken outbox cannot prevent a permanent failure from resolving."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
@@ -599,25 +654,29 @@ async def test_outbox_failure_does_not_change_video_outcome(
     record = queue_store.next_due(now=1)
     assert record is not None
 
-    def broken(*args: object, **kwargs: object) -> None:
-        """Simulate an outbox write failure."""
-        raise RuntimeError("outbox unavailable")
-
-    monkeypatch.setattr(queue_store, "enqueue_failure_alert", broken)
+    # Reject inserts from either connection so the worker exercises its usual
+    # error handling without replacing any of the real queue operations.
+    with closing(sqlite3.connect(settings.queue_file)) as db, db:
+        db.execute(
+            "CREATE TRIGGER broken_outbox BEFORE INSERT ON failure_alerts "
+            "BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END"
+        )
     await worker._transcribe_stage(
         tmp_path / "audio",
         record,
         settings,
-        queue_store,
+        async_queue_store,
         transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
         now=1,
     )
     assert queue_store.next_due(now=999999) is None
     assert queue_store.counts()[TerminalState.GIVE_UP_AUDIO] == 1
+    assert queue_store.next_failure_alert() is None
 
 
 async def test_repeated_retrying_download_failures_stay_silent(
-    tmp_path: Path, queue_store: QueueStore, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Repeated transient download failures log without creating Discord alerts."""
     # Arrange
@@ -646,7 +705,7 @@ async def test_repeated_retrying_download_failures_stay_silent(
             await worker._process_record_audio(
                 record,
                 settings,
-                queue_store,
+                async_queue_store,
                 client,
                 download_audio=download,
                 compress_audio=FakeCompress(),

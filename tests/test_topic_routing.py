@@ -5,19 +5,23 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx2
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from helpers import make_settings, make_takeaways, make_video_entry
 from tldw import alerts, worker
 from tldw.app import create_app
+from tldw.async_queue import AsyncQueueStore
 from tldw.outputs import Layout
-from tldw.queue import TerminalState, open_store
+from tldw.queue import QueueStore, TerminalState, open_store
 from tldw.topics import load_topics
 
 
@@ -198,7 +202,19 @@ def test_csv_override_conflict_uses_nonblank_entries(
             assert app.state.topics is not None
 
 
-def test_callback_uses_immutable_topic_snapshot(
+@asynccontextmanager
+async def _callback_client(app: FastAPI) -> AsyncGenerator[httpx2.AsyncClient]:
+    """Run the app lifespan and HTTP requests on the queue's event loop."""
+    async with (
+        app.router.lifespan_context(app),
+        httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+    ):
+        yield client
+
+
+async def test_callback_uses_immutable_topic_snapshot(
     tmp_path: Path, topic_file: Path
 ) -> None:
     """Callbacks keep original routing even after the YAML file changes."""
@@ -211,33 +227,33 @@ def test_callback_uses_immutable_topic_snapshot(
     second = "UCABCDEFGHIJKLMNOPQRSTUV"
 
     # Act
-    with TestClient(app) as client:
+    async with _callback_client(app) as client:
         topic_file.write_text("invalid")
-        assert (
-            client.post("/pubsub/callback", content=atom("one", first)).status_code
-            == 200
+        response = await client.post("/pubsub/callback", content=atom("one", first))
+        assert response.status_code == 200
+        response = await client.post("/pubsub/callback", content=atom("two", second))
+        assert response.status_code == 200
+        response = await client.post(
+            "/pubsub/callback", content=atom("unknown", "UCxxxxxxxxxxxxxxxxxxxxxx")
         )
-        assert (
-            client.post("/pubsub/callback", content=atom("two", second)).status_code
-            == 200
+        assert response.status_code == 200
+        one = await app.state.queue.run(
+            QueueStore.next_due, now=1e12, topic_ids=["default"]
         )
-        assert (
-            client.post(
-                "/pubsub/callback", content=atom("unknown", "UCxxxxxxxxxxxxxxxxxxxxxx")
-            ).status_code
-            == 200
+        two = await app.state.queue.run(
+            QueueStore.next_due, now=1e12, topic_ids=["second"]
         )
-        assert (
-            app.state.queue.next_due(now=1e12, topic_ids=["default"]).video_id == "one"
-        )
-        assert (
-            app.state.queue.next_due(now=1e12, topic_ids=["second"]).video_id == "two"
-        )
-        assert app.state.queue.counts()["pending"] == 2
+        assert one is not None and one.video_id == "one"
+        assert two is not None and two.video_id == "two"
+        assert (await app.state.queue.run(QueueStore.counts))["pending"] == 2
 
 
 async def test_worker_binds_saved_topic_prompt_and_webhook(
-    tmp_path: Path, topic_file: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    topic_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """One serial worker uses each saved route and its own analyzer."""
     # Arrange
@@ -246,13 +262,12 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
         tmp_path, topics_file=topic_file, discord_webhook_url=None, openai_api_key="key",
         opencode_url="https://opencode.example.test", opencode_password="test-token",
     )
-    store = open_store(tmp_path / "queue.db")
     transcript = tmp_path / "cached.txt"
     transcript.write_text("transcript")
     for video, topic in [("one", "default"), ("two", "second")]:
-        store.enqueue(make_video_entry(video), topic_id=topic)
-        store.reschedule(video, transcript_path=str(transcript))
-    store.enqueue(make_video_entry("orphan"), topic_id="missing")
+        queue_store.enqueue(make_video_entry(video), topic_id=topic)
+        queue_store.reschedule(video, transcript_path=str(transcript))
+    queue_store.enqueue(make_video_entry("orphan"), topic_id="missing")
     seen = []
 
     class Analyzer:
@@ -265,6 +280,7 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
             system_prompt: str,
             layout: Layout | None = None,
         ) -> None:
+            """Save the prompt and response layout selected for this topic."""
             self.prompt = system_prompt
             self.layout = layout
 
@@ -296,7 +312,7 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
                 settings,
-                store,
+                async_queue_store,
                 client,
                 registry=registry,
                 send_embeds=send_embeds,
@@ -306,9 +322,8 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     # Assert
     assert seen == [("one", "first prompt"), ("two", "second prompt")]
     assert sends == ["https://example.test/one", "https://example.test/two"]
-    orphan = store.next_due()
+    orphan = queue_store.next_due()
     assert orphan is not None and orphan.video_id == "orphan"
-    store.close()
 
 
 async def test_callback_restart_reassignment_preserves_saved_route(
@@ -329,12 +344,10 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     )
     transport = httpx2.MockTransport(lambda _: httpx2.Response(204))
     app = create_app(settings, transport=transport)
-    with TestClient(app) as client:
-        assert (
-            client.post("/pubsub/callback", content=atom("old", source)).status_code
-            == 200
-        )
-        old = app.state.queue.next_due(topic_ids=["default"])
+    async with _callback_client(app) as client:
+        response = await client.post("/pubsub/callback", content=atom("old", source))
+        assert response.status_code == 200
+        old = await app.state.queue.run(QueueStore.next_due, topic_ids=["default"])
         assert old is not None and old.video_id == "old"
 
     document = json.loads(topic_file.read_text())
@@ -348,18 +361,17 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     app = create_app(settings, transport=transport)
     transcript = tmp_path / "cached.txt"
     transcript.write_text("cached transcript")
-    with TestClient(app) as client:
-        assert (
-            client.post("/pubsub/callback", content=atom("new", source)).status_code
-            == 200
-        )
-        new = app.state.queue.next_due(topic_ids=["second"])
+    async with _callback_client(app) as client:
+        response = await client.post("/pubsub/callback", content=atom("new", source))
+        assert response.status_code == 200
+        new = await app.state.queue.run(QueueStore.next_due, topic_ids=["second"])
         assert new is not None and new.video_id == "new"
-        app.state.queue.reschedule("old", transcript_path=str(transcript))
-        app.state.queue.reschedule("new", transcript_path=str(transcript))
+        for video in ("old", "new"):
+            await app.state.queue.run(
+                QueueStore.reschedule, video, transcript_path=str(transcript)
+            )
 
     registry = load_topics(topic_file)
-    store = open_store(settings.queue_file)
     analyzed = []
     requests = []
     iterations = 0
@@ -374,6 +386,7 @@ async def test_callback_restart_reassignment_preserves_saved_route(
             system_prompt: str,
             layout: Layout | None = None,
         ) -> None:
+            """Save the restarted topic's prompt and response layout."""
             self.prompt = system_prompt
             self.layout = layout
 
@@ -401,11 +414,16 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     worker_settings = settings.model_copy(update={"openai_api_key": "key"})
 
     # Act
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
-        with pytest.raises(asyncio.CancelledError):
-            await worker.transcript_loop(
-                worker_settings, store, client, registry=registry, sleep=stop
-            )
+    store = await AsyncQueueStore.open(settings.queue_file)
+    try:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+            with pytest.raises(asyncio.CancelledError):
+                await worker.transcript_loop(
+                    worker_settings, store, client, registry=registry, sleep=stop
+                )
+        counts = await store.run(QueueStore.counts)
+    finally:
+        await store.close()
 
     # Assert
     assert analyzed == [
@@ -418,13 +436,17 @@ async def test_callback_restart_reassignment_preserves_saved_route(
     ]
     assert "old" in requests[0][1]["embeds"][0]["url"]
     assert "new" in requests[1][1]["embeds"][0]["url"]
-    assert store.counts()["DONE"] == 2
-    store.close()
+    assert counts["DONE"] == 2
 
 
 @pytest.mark.parametrize("failure", ["status", "transport"])
 async def test_delivery_logs_do_not_expose_webhook(
-    tmp_path: Path, topic_file: Path, caplog: pytest.LogCaptureFixture, failure: str
+    tmp_path: Path,
+    topic_file: Path,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """HTTP status and transport failures never log webhook credentials."""
     # Arrange
@@ -433,9 +455,8 @@ async def test_delivery_logs_do_not_expose_webhook(
     settings = make_settings(
         tmp_path, discord_webhook_url=url, discord_alert_user_id="1" * 18
     )
-    store = open_store(tmp_path / "queue.db")
-    store.enqueue(make_video_entry("one"))
-    store.enqueue_failure_alert("one", "stage", "failed", True)
+    queue_store.enqueue(make_video_entry("one"))
+    queue_store.enqueue_failure_alert("one", "stage", "failed", True)
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         """Simulate a Discord failure without network access."""
@@ -446,11 +467,10 @@ async def test_delivery_logs_do_not_expose_webhook(
     # Act
     caplog.set_level(logging.INFO)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
-        assert not await alerts.flush_failure_alert(settings, store, client)
+        assert not await alerts.flush_failure_alert(settings, async_queue_store, client)
 
     # Assert
     assert secret not in caplog.text
-    store.close()
 
 
 @pytest.mark.parametrize("failure", ["status", "transport"])
@@ -459,6 +479,8 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """Retrying delivery failures stay silent even when reschedule persistence fails."""
     # Arrange
@@ -469,11 +491,10 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
         discord_alert_user_id="1" * 18,
         discord_webhook_url=f"https://example.test/{secret}",
     )
-    store = open_store(tmp_path / "queue.db")
-    store.enqueue(make_video_entry("video"))
+    queue_store.enqueue(make_video_entry("video"))
     transcript = tmp_path / "cached.txt"
     transcript.write_text("")
-    store.reschedule("video", transcript_path=str(transcript))
+    queue_store.reschedule("video", transcript_path=str(transcript))
 
     def fail_store(*_args: object, **_kwargs: object) -> None:
         """Fail both alert persistence and the delivery reschedule."""
@@ -493,26 +514,29 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
         """Stop after one iteration regardless of its outcome."""
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(store, "enqueue_failure_alert", fail_store)
-    monkeypatch.setattr(store, "reschedule", fail_store)
+    monkeypatch.setattr(QueueStore, "enqueue_failure_alert", fail_store)
+    monkeypatch.setattr(QueueStore, "reschedule", fail_store)
     caplog.set_level(logging.INFO)
 
     # Act
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
-                settings, store, client, analyze=analyze, sleep=stop
+                settings, async_queue_store, client, analyze=analyze, sleep=stop
             )
 
     # Assert
     assert "could not persist failure alert" not in caplog.text
     assert "processing raised" in caplog.text
     assert secret not in caplog.text
-    store.close()
 
 
 async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
-    tmp_path: Path, topic_file: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    topic_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """The alert loop retries even a disabled route without delaying healthy routes."""
     # Arrange
@@ -526,11 +550,10 @@ async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
         openai_api_key="key",
         discord_alert_user_id="1" * 18,
     )
-    store = open_store(tmp_path / "queue.db")
     for video, route in [("bad", "default"), ("good", "second")]:
-        store.enqueue(make_video_entry(video), topic_id=route)
-        store.enqueue_failure_alert(video, "stage", "failure", False)
-        store.mark_terminal(video, TerminalState.GIVE_UP_NEVER)
+        queue_store.enqueue(make_video_entry(video), topic_id=route)
+        queue_store.enqueue_failure_alert(video, "stage", "failure", False)
+        queue_store.mark_terminal(video, TerminalState.GIVE_UP_NEVER)
     requests: list[tuple[str, float]] = []
     elapsed = 0.0
 
@@ -554,17 +577,18 @@ async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
     monkeypatch.setattr(alerts, "time", SimpleNamespace(monotonic=monotonic))
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(asyncio.CancelledError):
-            await alerts.alert_loop(settings, store, client, registry=registry, sleep=advance)
+            await alerts.alert_loop(
+                settings, async_queue_store, client, registry=registry, sleep=advance
+            )
 
     assert [path for path, _ in requests] == ["/one", "/two", "/one"]
     assert requests[0][1] == 0
     assert requests[1][1] < 60
     assert requests[2][1] == 60
-    assert store.next_failure_alert() is None
-    store.close()
+    assert queue_store.next_failure_alert() is None
 
 
-def test_disabled_only_snapshot_drops_every_callback(
+async def test_disabled_only_snapshot_drops_every_callback(
     tmp_path: Path, topic_file: Path
 ) -> None:
     """An empty active index drops both disabled and unknown sources."""
@@ -579,24 +603,23 @@ def test_disabled_only_snapshot_drops_every_callback(
     )
 
     # Act and assert
-    with TestClient(app) as client:
-        assert (
-            client.post(
-                "/pubsub/callback", content=atom("disabled", "UCabcdefghijklmnopqrstuv")
-            ).status_code
-            == 200
+    async with _callback_client(app) as client:
+        response = await client.post(
+            "/pubsub/callback", content=atom("disabled", "UCabcdefghijklmnopqrstuv")
         )
-        assert (
-            client.post(
-                "/pubsub/callback", content=atom("unknown", "UCxxxxxxxxxxxxxxxxxxxxxx")
-            ).status_code
-            == 200
+        assert response.status_code == 200
+        response = await client.post(
+            "/pubsub/callback", content=atom("unknown", "UCxxxxxxxxxxxxxxxxxxxxxx")
         )
-        assert app.state.queue.counts()["pending"] == 0
+        assert response.status_code == 200
+        assert (await app.state.queue.run(QueueStore.counts))["pending"] == 0
 
 
 async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
-    tmp_path: Path, topic_file: Path
+    tmp_path: Path,
+    topic_file: Path,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """Unsetting YAML cannot reroute a job; restoring it keeps its original age."""
     # Arrange
@@ -605,8 +628,7 @@ async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
         openai_api_key="key",
         discord_webhook_url="https://example.test/legacy",
     )
-    store = open_store(tmp_path / "queue.db")
-    store.enqueue(
+    queue_store.enqueue(
         make_video_entry("old"),
         now=time.time() - settings.giveup_seconds - 1,
         topic_id="second",
@@ -627,14 +649,14 @@ async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
-                settings, store, client, sleep=stop, analyze=analyze
+                settings, async_queue_store, client, sleep=stop, analyze=analyze
             )
-        record = store.next_due()
+        record = queue_store.next_due()
         assert record is not None and record.attempts == 0
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
                 settings,
-                store,
+                async_queue_store,
                 client,
                 sleep=stop,
                 analyze=analyze,
@@ -643,13 +665,15 @@ async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(
 
     # Assert
     assert sleeps == 2
-    assert store.next_due() is None
-    assert store.counts()["GIVE_UP_NEVER"] == 1
-    store.close()
+    assert queue_store.next_due() is None
+    assert queue_store.counts()["GIVE_UP_NEVER"] == 1
 
 
 async def test_only_disabled_route_retries_one_terminal_analysis_alert(
-    tmp_path: Path, topic_file: Path
+    tmp_path: Path,
+    topic_file: Path,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """A failed webhook retries the queued alert without a second plain notice."""
     # Arrange
@@ -664,14 +688,13 @@ async def test_only_disabled_route_retries_one_terminal_analysis_alert(
         openai_api_key="key",
         discord_alert_user_id="1" * 18,
     )
-    store = open_store(tmp_path / "queue.db")
     transcript = tmp_path / "cached.txt"
     transcript.write_text("some transcript")
-    store.enqueue(make_video_entry("cached"), topic_id="default")
-    store.reschedule("cached", transcript_path=str(transcript))
-    store.enqueue(make_video_entry("terminal"), topic_id="default")
-    store.mark_terminal("terminal", TerminalState.GIVE_UP_NEVER)
-    store.enqueue_failure_alert("terminal", "download", "failed", False)
+    queue_store.enqueue(make_video_entry("cached"), topic_id="default")
+    queue_store.reschedule("cached", transcript_path=str(transcript))
+    queue_store.enqueue(make_video_entry("terminal"), topic_id="default")
+    queue_store.mark_terminal("terminal", TerminalState.GIVE_UP_NEVER)
+    queue_store.enqueue_failure_alert("terminal", "download", "failed", False)
     requests = []
 
     def respond(request: httpx2.Request) -> httpx2.Response:
@@ -692,19 +715,25 @@ async def test_only_disabled_route_retries_one_terminal_analysis_alert(
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
                 settings,
-                store,
+                async_queue_store,
                 client,
                 registry=registry,
                 analyze=fail_analysis,
                 sleep=stop,
             )
         assert requests == []  # The video worker only queues the notices.
-        assert store.counts()["DONE"] == 1
-        assert await alerts.flush_failure_alert(settings, store, client, registry=registry)
+        assert queue_store.counts()["DONE"] == 1
+        assert await alerts.flush_failure_alert(
+            settings, async_queue_store, client, registry=registry
+        )
         assert "Stage: download" in requests[0][1]["content"]
-        assert not await alerts.flush_failure_alert(settings, store, client, registry=registry)
-        assert store.next_failure_alert() is not None
-        assert await alerts.flush_failure_alert(settings, store, client, registry=registry)
+        assert not await alerts.flush_failure_alert(
+            settings, async_queue_store, client, registry=registry
+        )
+        assert queue_store.next_failure_alert() is not None
+        assert await alerts.flush_failure_alert(
+            settings, async_queue_store, client, registry=registry
+        )
 
     # Assert
     assert len(requests) == 3
@@ -715,12 +744,15 @@ async def test_only_disabled_route_retries_one_terminal_analysis_alert(
     assert "Stage: analysis" in content
     assert "No summary was generated; no automatic retry." in content
     assert "some transcript" not in content and "model unavailable" not in content
-    assert store.next_failure_alert() is None
-    store.close()
+    assert queue_store.next_failure_alert() is None
 
 
 async def test_failed_summary_does_not_block_other_topic(
-    tmp_path: Path, topic_file: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    topic_file: Path,
+    caplog: pytest.LogCaptureFixture,
+    queue_store: QueueStore,
+    async_queue_store: AsyncQueueStore,
 ) -> None:
     """A bad webhook reschedules only its video and never logs its token."""
     # Arrange
@@ -735,12 +767,11 @@ async def test_failed_summary_does_not_block_other_topic(
         },
     )
     settings = make_settings(tmp_path, openai_api_key="key", discord_webhook_url=None)
-    store = open_store(tmp_path / "queue.db")
     transcript = tmp_path / "cached.txt"
     transcript.write_text("")
     for video, topic in [("bad", "default"), ("good", "second")]:
-        store.enqueue(make_video_entry(video), topic_id=topic)
-        store.reschedule(video, transcript_path=str(transcript))
+        queue_store.enqueue(make_video_entry(video), topic_id=topic)
+        queue_store.reschedule(video, transcript_path=str(transcript))
     requests = []
     iterations = 0
 
@@ -765,11 +796,15 @@ async def test_failed_summary_does_not_block_other_topic(
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
         with pytest.raises(asyncio.CancelledError):
             await worker.transcript_loop(
-                settings, store, client, registry=registry, analyze=analyze, sleep=stop
+                settings,
+                async_queue_store,
+                client,
+                registry=registry,
+                analyze=analyze,
+                sleep=stop,
             )
 
     # Assert
     assert len(requests) == 2
-    assert store.counts() == {"pending": 1, "DONE": 1}
+    assert queue_store.counts() == {"pending": 1, "DONE": 1}
     assert "sentinel-webhook-token" not in caplog.text
-    store.close()

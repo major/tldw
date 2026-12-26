@@ -423,6 +423,8 @@ src/tldw/
   hub.py            # subscribe(), build_subscribe_form(), topic_url()
   renderer.py       # format_video_line(entry) -> str
   transcribe.py     # OpenAI speech-to-text client
+  yaml_support.py   # safe YAML loader that rejects duplicate or unhashable mapping keys
+  youtube.py        # channel-ID pattern, deep links, and timestamps
 
 tests/
   conftest.py             # shared fixtures (captured Atom payload)
@@ -437,6 +439,13 @@ tests/
 
 channels.yaml       # default channel list
 ```
+
+Channel prompts, topics, and output layouts share the strict YAML loader, but
+validate their own schemas and report errors with their own file and field
+context. Loading a layout does not import runtime settings. The legacy channel
+catalog, channel prompts, and topics share `tldw.youtube.CHANNEL_ID_RE` without
+changing how they apply it: legacy resolution uses `match`, prompt keys use
+`fullmatch`, and topic fields use Pydantic's string pattern validation.
 
 ## Out of scope :no_entry_sign:
 

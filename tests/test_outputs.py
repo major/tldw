@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
+from textwrap import dedent
 from typing import Any, cast
 
 import pytest
@@ -20,7 +23,40 @@ from tldw.outputs import (
 from tldw.takeaways import Takeaway, TakeawayBullet
 
 
+def test_outputs_import_does_not_load_settings() -> None:
+    """Importing output layouts in a fresh process does not load runtime settings."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = dedent("""\
+        import sys
+        from pathlib import Path
+        import pytest_socket
+
+        pytest_socket.disable_socket()
+        source = Path(sys.argv[1])
+        sys.path.insert(0, str(source))
+        forbidden = ("tldw.config", "pydantic_settings")
+
+        import tldw.outputs
+        assert Path(tldw.outputs.__file__).resolve() == source / "tldw" / "outputs.py"
+        loaded = {
+            name for name in sys.modules for prefix in forbidden
+            if name == prefix or name.startswith(prefix + ".")
+        }
+        assert not loaded, f"outputs import loaded settings: {sorted(loaded)}"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def write_layout(tmp_path: Path, text: str) -> Path:
+    """Write a temporary layout file for a loader test."""
     path = tmp_path / "layout.yaml"
     path.write_text(text, encoding="utf-8")
     return path
@@ -257,8 +293,12 @@ sections:
 @pytest.mark.parametrize(
     ("document", "reason"),
     [
-        ("sections: [", "invalid YAML"),
-        ("sections: []\nsections: []\n", "duplicate mapping key"),
+        ("sections: [sentinel-secret", "line 1, column 27: invalid YAML"),
+        (
+            "sections:\n  - sentinel-secret: 1\n    sentinel-secret: 2\n",
+            "line 3: duplicate mapping key",
+        ),
+        ("sections:\n  - ? [sentinel-secret]\n    : 1\n", "line 2: invalid mapping key"),
         ("sections: []\n", "sections"),
         (
             "sections:\n"
@@ -339,6 +379,7 @@ sections:
 def test_invalid_layout_files_are_sanitized(
     tmp_path: Path, document: str, reason: str
 ) -> None:
+    """Wrap YAML and schema errors with safe layout-specific locations."""
     path = write_layout(tmp_path, document)
 
     with pytest.raises(LayoutError) as exc:
@@ -347,6 +388,7 @@ def test_invalid_layout_files_are_sanitized(
     message = str(exc.value)
     assert str(path) in message
     assert reason in message
+    assert "sentinel-secret" not in message
 
 
 def test_invalid_values_are_not_echoed(tmp_path: Path) -> None:

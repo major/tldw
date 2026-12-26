@@ -1,6 +1,11 @@
-"""Helpers for building YouTube deep links and readable timestamps."""
+"""YouTube identifiers, deep links, and readable timestamps."""
 
 from __future__ import annotations
+
+import re
+
+# A YouTube channel ID is "UC" followed by 22 characters from [A-Za-z0-9_-].
+CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 
 
 def youtube_deep_link(video_id: str, seconds: int | float) -> str:

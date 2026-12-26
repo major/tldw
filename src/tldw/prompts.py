@@ -8,8 +8,9 @@ from types import MappingProxyType
 
 import yaml
 
-from tldw.config import UniqueKeyLoader, YamlMappingError, _CHANNEL_ID_RE
 from tldw.outputs import Layout, LayoutError, load_layout
+from tldw.yaml_support import UniqueKeyLoader, YamlMappingError
+from tldw.youtube import CHANNEL_ID_RE
 
 
 class PromptsConfigError(ValueError):
@@ -63,7 +64,7 @@ def load_channel_prompts(path: Path) -> Mapping[str, ChannelBriefing]:
     try:
         document = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
     except YamlMappingError as exc:
-        raise PromptsConfigError(f"{path}: {exc}") from None
+        raise PromptsConfigError(f"{path}: line {exc.line}: {exc}") from None
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = f"line {mark.line + 1}, column {mark.column + 1}" if mark else "document"
@@ -79,7 +80,7 @@ def load_channel_prompts(path: Path) -> Mapping[str, ChannelBriefing]:
 
     briefings: dict[str, ChannelBriefing] = {}
     for channel_id, entry in channels.items():
-        if not isinstance(channel_id, str) or not _CHANNEL_ID_RE.fullmatch(channel_id):
+        if not isinstance(channel_id, str) or not CHANNEL_ID_RE.fullmatch(channel_id):
             raise PromptsConfigError(f"{path}: channels: invalid channel ID")
         location = f"{path}: channels.{channel_id}"
         prompt_location = location

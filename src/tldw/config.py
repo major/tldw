@@ -15,7 +15,6 @@ listing all of the offenders at once so the operator can fix them in one pass.
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,12 +22,11 @@ import yaml
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from tldw.youtube import CHANNEL_ID_RE
+
 __all__ = ["Settings", "resolve_channel_ids"]
 
 logger = logging.getLogger(__name__)
-
-# YouTube channel ids are "UC" followed by 22 characters from [A-Za-z0-9_-].
-_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 
 # OpenAI's /v1/audio/transcriptions endpoint accepts this exact set of input
 # containers. Rejecting unknown values at startup prevents a typo (e.g. "ogg" or
@@ -37,32 +35,6 @@ _CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 _OPENAI_AUDIO_FORMATS: frozenset[str] = frozenset(
     {"mp3", "mp4", "mpeg", "mpga", "m4a", "wav", "webm"}
 )
-
-
-class YamlMappingError(ValueError):
-    """A YAML mapping contains an invalid or repeated key."""
-
-
-class UniqueKeyLoader(yaml.SafeLoader):
-    """Load YAML without silently overwriting keys."""
-
-    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        """Construct a mapping with a useful line number for invalid keys."""
-        result = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in result
-            except TypeError:
-                raise YamlMappingError(
-                    f"line {key_node.start_mark.line + 1}: invalid mapping key"
-                ) from None
-            if duplicate:
-                raise YamlMappingError(
-                    f"line {key_node.start_mark.line + 1}: duplicate mapping key"
-                )
-            result[key] = self.construct_object(value_node, deep=deep)
-        return result
 
 
 class Settings(BaseSettings):
@@ -309,9 +281,10 @@ def _validate_channel_ids(channel_ids: list[str]) -> list[str]:
     """Return the channel ids unchanged, or raise ValueError for invalid ones.
 
     The error lists every invalid id at once so a single run reveals all of the
-    fixes needed instead of failing one id at a time.
+    fixes needed instead of failing one id at a time. Keep the legacy use of
+    ``match``: ``$`` can match before a final newline in a YAML scalar.
     """
-    invalid = [cid for cid in channel_ids if not _CHANNEL_ID_RE.match(cid)]
+    invalid = [cid for cid in channel_ids if not CHANNEL_ID_RE.match(cid)]
     if invalid:
         raise ValueError("invalid YouTube channel id(s): " + ", ".join(invalid))
     return channel_ids

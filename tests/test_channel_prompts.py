@@ -201,8 +201,16 @@ def test_channel_manifest_resolves_prompt_and_layout_mappings(tmp_path: Path) ->
         (f"channels:\n  {CHANNEL}: blank.md\n", "prompt is blank"),
         (f"channels:\n  {CHANNEL}: missing.md\n", "cannot read prompt"),
         (f"channels:\n  {CHANNEL}: /absolute.md\n", "expected relative path"),
-        ("channels:\n  invalid-id: blank.md\n", "invalid channel ID"),
-        (f"channels:\n  {CHANNEL}: a.md\n  {CHANNEL}: b.md\n", "duplicate mapping key"),
+        ("channels:\n  sentinel-secret: blank.md\n", "channels: invalid channel ID"),
+        (
+            'channels:\n  "UCsentinel-secret0000000\\n": blank.md\n',
+            "channels: invalid channel ID",
+        ),
+        (
+            "channels:\n  sentinel-secret: a.md\n  sentinel-secret: b.md\n",
+            "line 3: duplicate mapping key",
+        ),
+        ("channels:\n  ? [sentinel-secret]\n  : a.md\n", "line 2: invalid mapping key"),
         (f"channels:\n  {CHANNEL}: {{}}\n", "expected prompt or output"),
         (f"channels:\n  {CHANNEL}: {{extra: blank.md}}\n", "unknown key"),
         (f"channels:\n  {CHANNEL}: []\n", "expected relative path or mapping"),
@@ -239,7 +247,7 @@ async def test_invalid_channel_manifest_rejected_before_startup_and_in_preflight
     settings = make_settings(tmp_path, callback_url=None)
     app = create_app(settings)
 
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(PromptsConfigError, match=reason) as startup_error:
         async with app.router.lifespan_context(app):
             pytest.fail("Startup should reject the invalid prompt configuration")
     with pytest.raises(SystemExit) as error:
@@ -247,7 +255,10 @@ async def test_invalid_channel_manifest_rejected_before_startup_and_in_preflight
 
     assert not settings.queue_file.exists()
     assert error.value.code == 1
-    assert reason in capsys.readouterr().err
+    for message in (str(startup_error.value), capsys.readouterr().err):
+        assert str(manifest) in message
+        assert reason in message
+        assert "sentinel-secret" not in message
 
 
 async def test_bad_channel_output_rejected_before_startup_and_in_preflight(

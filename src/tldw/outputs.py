@@ -19,8 +19,8 @@ from pydantic import (
     model_validator,
 )
 
-from tldw.config import UniqueKeyLoader, YamlMappingError
 from tldw.takeaways import WATCH_ITEM_MAX_CHARS, Takeaway, TakeawayBullet
+from tldw.yaml_support import UniqueKeyLoader, YamlMappingError
 
 __all__ = [
     "BulletsSection",
@@ -340,7 +340,7 @@ def load_layout(path: Path) -> Layout:
     except (OSError, UnicodeError):
         raise LayoutError(f"{path}: document: cannot read layout") from None
     except YamlMappingError as exc:
-        raise LayoutError(f"{path}: {exc}") from None
+        raise LayoutError(f"{path}: line {exc.line}: {exc}") from None
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = (

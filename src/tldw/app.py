@@ -168,7 +168,7 @@ async def _renewal_loop(
                 )
 
 
-def _filter_known_channels(
+async def _filter_known_channels(
     entries: list[VideoEntry], settings: Settings
 ) -> list[VideoEntry]:
     """Return only the entries whose channel is still in the configured list.
@@ -177,13 +177,13 @@ def _filter_known_channels(
     to five days after the channel is removed from the list. Dropping those
     entries stops removed channels from being processed.
 
-    An empty resolved list means there is no channel config, so nothing is
-    filtered. If the list cannot be read or validated, the entries pass through
-    unfiltered and the error is logged. The hub must still get a 200, so this
-    function never raises.
+    Resolve the list on every delivery so file edits take effect without a
+    restart. Run resolution in a thread so YAML reads and parsing do not block
+    other requests. If the list is empty or resolution fails, pass entries
+    through unfiltered so the hub still gets a 200.
     """
     try:
-        known = set(tldw_config.resolve_channel_ids(settings))
+        known = set(await asyncio.to_thread(tldw_config.resolve_channel_ids, settings))
     except Exception:
         # Broad on purpose: invalid IDs, YAML, or schema raise ValueError, and
         # file access can raise OSError. Errors must not cause a 500 and hub retry.
@@ -396,7 +396,7 @@ def create_app(
         # the configured list so they are not processed.
         topics: TopicRegistry | None = app.state.topics
         if topics is None:
-            entries = _filter_known_channels(entries, settings)
+            entries = await _filter_known_channels(entries, settings)
         else:
             dropped = [
                 entry for entry in entries if entry.channel_id not in topics.by_channel

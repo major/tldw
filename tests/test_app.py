@@ -6,7 +6,8 @@ and anything malformed returns 404. The POST half accepts a delivery, verifies
 the optional HMAC signature, parses the Atom feed, and prints one line per
 video. The POST tests are sociable: they drive the real ``feed.parse_atom`` and
 the real ``renderer.format_video_line`` and observe stdout, so they exercise the
-whole path instead of mocking the parser or the renderer.
+whole path instead of mocking the parser or the renderer. The legacy allowlist
+concurrency test uses two in-process ASGI requests on the same event loop.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import asyncio
 import hashlib
 import hmac as _hmac
 import logging
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -1489,6 +1491,120 @@ def test_notify_drops_delivery_from_removed_channel(
     ]
 
 
+async def test_notify_legacy_channel_read_does_not_block_version(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /version completes before a held legacy channel YAML read returns."""
+    # Arrange: only the target file read is gated; resolution and parsing are real.
+    channels_file = make_channels_file(tmp_path, [_CHANNEL_1])
+    app = create_app(make_settings(tmp_path, channel_ids_file=channels_file))
+    payload = _delivery_payload(
+        [("v_ReadAllowed", _CHANNEL_1), ("v_ReadRejected", _CHANNEL_2)]
+    )
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    read_started = asyncio.Event()
+    release_read = threading.Event()
+    read_finished = threading.Event()
+    read_text = Path.read_text
+
+    def hold_channel_read(
+        path: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> str:
+        """Announce the selected read and hold it until the probe completes."""
+        if path != channels_file:
+            return read_text(path, encoding, errors, newline)
+        loop.call_soon_threadsafe(read_started.set)
+        try:
+            # An inline read cannot wait for its own loop to release it. Let it
+            # finish so the ordering assertion fails without waiting for a timer.
+            if threading.current_thread() is not loop_thread:
+                release_read.wait(timeout=10)
+            return read_text(path, encoding, errors, newline)
+        finally:
+            read_finished.set()
+
+    monkeypatch.setattr(Path, "read_text", hold_channel_read)
+
+    # Act: ASGITransport runs both requests on this loop, without startup work.
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        delivery = asyncio.create_task(
+            client.post("/pubsub/callback", content=payload)
+        )
+        try:
+            await asyncio.wait_for(read_started.wait(), timeout=5)
+            probe = await asyncio.wait_for(client.get("/version"), timeout=5)
+
+            # Assert before releasing the read. Timeouts are only cleanup bounds.
+            assert probe.status_code == 200
+            assert not read_finished.is_set(), (
+                "/version did not complete before the legacy channel YAML read returned"
+            )
+        finally:
+            release_read.set()
+            response = await asyncio.wait_for(delivery, timeout=5)
+
+    assert response.status_code == 200
+    out = capsys.readouterr().out
+    assert "Title v_ReadAllowed" in out
+    assert "Title v_ReadRejected" not in out
+
+
+def test_notify_reloads_legacy_channel_file_between_deliveries(tmp_path: Path) -> None:
+    """Editing the legacy allowlist changes which entries the next POST enqueues."""
+    # Arrange: send both channels each time, with distinct IDs to avoid dedup.
+    channels_file = make_channels_file(tmp_path, [_CHANNEL_1])
+    settings = make_settings(
+        tmp_path, channel_ids_file=channels_file, callback_url=None
+    )
+    first_payload = _delivery_payload(
+        [("v_BeforeOne", _CHANNEL_1), ("v_BeforeTwo", _CHANNEL_2)]
+    )
+    next_payload = _delivery_payload(
+        [("v_AfterOne", _CHANNEL_1), ("v_AfterTwo", _CHANNEL_2)]
+    )
+
+    # Act: keep the same running app across the edit and both deliveries.
+    with TestClient(create_app(settings)) as client:
+        first = client.post("/pubsub/callback", content=first_payload)
+        make_channels_file(tmp_path, [_CHANNEL_2])
+        second = client.post("/pubsub/callback", content=next_payload)
+
+    # Assert
+    assert first.status_code == second.status_code == 200
+    assert read_titles(settings.queue_file) == {"Title v_BeforeOne", "Title v_AfterTwo"}
+
+
+def test_notify_channel_env_override_takes_precedence_over_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy delivery uses TLDW_CHANNEL_IDS instead of the YAML allowlist."""
+    # Arrange
+    channels_file = make_channels_file(tmp_path, [_CHANNEL_1])
+    monkeypatch.setenv("TLDW_CHANNEL_IDS", _CHANNEL_2)
+    settings = make_settings(
+        tmp_path, channel_ids_file=channels_file, callback_url=None
+    )
+    payload = _delivery_payload(
+        [("v_FileAllowed", _CHANNEL_1), ("v_EnvAllowed", _CHANNEL_2)]
+    )
+
+    # Act
+    with TestClient(create_app(settings)) as client:
+        response = client.post("/pubsub/callback", content=payload)
+
+    # Assert
+    assert response.status_code == 200
+    assert read_titles(settings.queue_file) == {"Title v_EnvAllowed"}
+
+
 @pytest.mark.parametrize(
     "channel_ids",
     [
@@ -1539,18 +1655,23 @@ def test_notify_without_channel_config_enqueues_every_entry(
         pytest.param("channels: [{channel_id: not-a-channel-id}]", id="invalid-id"),
         pytest.param("channels: [", id="malformed-yaml"),
         pytest.param('["UC_REMOVEDFIXTURE0000001"]', id="wrong-shape"),
+        pytest.param(None, id="unreadable-directory"),
     ],
 )
 def test_notify_unreadable_channel_config_delivers_unfiltered_and_returns_200(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
-    file_text: str,
+    file_text: str | None,
 ) -> None:
-    """A channel file that cannot be resolved logs an error and still delivers everything."""
+    """Invalid YAML or a file access error is logged and still delivers everything."""
     # Arrange
     channels_file = tmp_path / "channels.yaml"
-    channels_file.write_text(file_text, encoding="utf-8")
+    if file_text is None:
+        # The path exists but read_text raises OSError, even with privileged CI.
+        channels_file.mkdir()
+    else:
+        channels_file.write_text(file_text, encoding="utf-8")
     settings = make_settings(tmp_path, channel_ids_file=channels_file)
     app = create_app(settings)
     # The lifespan resolves channels at startup and would refuse to start on a

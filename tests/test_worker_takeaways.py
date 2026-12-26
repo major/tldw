@@ -107,19 +107,22 @@ class CountingSend:
 
 
 class CountingSendEmbeds:
-    """Embed-send fake that counts calls and records the embed lists."""
+    """Capture embed sends and optionally simulate a delivery failure."""
 
-    def __init__(self) -> None:
-        """Start with no recorded embed payloads."""
+    def __init__(self, *, raises: Exception | None = None) -> None:
+        """Start with no recorded payloads and configure any delivery error."""
         self.calls = 0
         self.embeds: list[list[dict[str, Any]]] = []
+        self.raises = raises
 
     async def __call__(
         self, client: object, url: str, embeds: list[dict[str, Any]], **kwargs: object
     ) -> None:
-        """Capture an embed payload without contacting Discord."""
+        """Capture an embed payload and replay any configured failure."""
         self.calls += 1
         self.embeds.append(embeds)
+        if self.raises is not None:
+            raise self.raises
 
 
 class FakeAnalyze:
@@ -306,23 +309,28 @@ def _alert_count(path: Path, video_id: str) -> int:
     ],
     ids=["builtin_timeout", "opencode_unavailable", "invalid_json"],
 )
-@pytest.mark.parametrize("prior_attempts", [0, 1], ids=["first", "second"])
+@pytest.mark.parametrize(("prior_attempts", "delay"), [(0, 30), (1, 60)], ids=["first", "second"])
 async def test_transient_llm_failure_reschedules_without_posting(
     queue_store: QueueStore,
     tmp_path: Path,
     exc: BaseException,
     prior_attempts: int,
+    delay: float,
 ) -> None:
-    """A transient failure before the final attempt posts nothing, sends no alert, and retries later."""
+    """A transient failure retries on the LLM count without posting or alerting."""
     # Arrange
     settings = make_settings(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
         openai_api_key="test-key",
         discord_alert_user_id=_ALERT_USER,
+        poll_base_seconds=30,
     )
     now = 1000.0
-    _enqueue_with_path(queue_store, _write_txt(tmp_path, _VIDEO_ID), _VIDEO_ID, now)
+    transcript = _write_txt(tmp_path, _VIDEO_ID)
+    _enqueue_with_path(queue_store, transcript, _VIDEO_ID, now)
+    for _ in range(2):
+        queue_store.mark_attempt(_VIDEO_ID, now=now)
     for _ in range(prior_attempts):
         queue_store.mark_llm_attempt(_VIDEO_ID)
     sender = CountingSend()
@@ -346,9 +354,39 @@ async def test_transient_llm_failure_reschedules_without_posting(
     assert embeds_sender.calls == 0
     row = read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)
     assert row["terminal_state"] is None
-    assert row["next_attempt_at"] > now
+    assert row["next_attempt_at"] == now + delay
+    assert row["attempts"] == 3
     assert row["llm_attempts"] == prior_attempts + 1
+    assert row["transcript_path"] == str(transcript)
     assert _alert_count(tmp_path / "queue.sqlite3", _VIDEO_ID) == 0
+
+
+async def test_embed_delivery_failure_reschedules_with_delivery_backoff(
+    queue_store: QueueStore, tmp_path: Path,
+) -> None:
+    """A failed send uses the 300s base and preserves the cached transcript."""
+    settings = make_settings(tmp_path, poll_base_seconds=30)
+    now = 1000.0
+    transcript = _write_txt(tmp_path, _VIDEO_ID)
+    _enqueue_with_path(queue_store, transcript, _VIDEO_ID, now)
+    queue_store.mark_attempt(_VIDEO_ID, now=now)
+    analyzer = FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}"))
+    sender = CountingSend()
+    embeds_sender = CountingSendEmbeds(raises=RuntimeError("webhook unavailable"))
+
+    await _run(
+        queue_store, tmp_path, settings=settings, now=now,
+        analyze=analyzer, sender=sender, embeds_sender=embeds_sender,
+    )
+
+    assert queue_store.next_due(now=2199) is None
+    retry = _fetch(queue_store, 2200)
+    assert retry.next_attempt_at == 2200  # Attempt three: 300 * 4 seconds.
+    assert retry.attempts == 2 and retry.llm_attempts == 1
+    assert retry.transcript_path == str(transcript)
+    assert transcript.exists()
+    assert analyzer.calls == embeds_sender.calls == 1
+    assert sender.calls == 0
 
 
 @pytest.mark.parametrize("failure", [

@@ -505,6 +505,28 @@ async def _record_terminal_failure(
     )
 
 
+async def _schedule_poll_retry(
+    store: AsyncQueueStore,
+    settings: Settings,
+    video_id: str,
+    *,
+    retry_from: float,
+    attempt: int,
+) -> None:
+    """Set only the due time using a caller-supplied timestamp and 1-based attempt.
+
+    Use the configured poll backoff without jitter. Scheduling neither records
+    an attempt nor updates any checkpoint or failure metadata.
+    """
+    delay = backoff_delay(
+        attempt,
+        base=settings.poll_base_seconds,
+        cap=settings.poll_cap_seconds,
+        jitter=0.0,
+    )
+    await store.run(QueueStore.reschedule, video_id, next_attempt_at=retry_from + delay)
+
+
 async def _process_record_audio(
     record: QueueRecord,
     settings: Settings,
@@ -572,14 +594,8 @@ async def _process_record_audio(
             text = txt_path.read_text(encoding="utf-8")
         except OSError:
             logger.exception("cached transcript unreadable for %s", record.video_id)
-            delay = backoff_delay(
-                record.attempts + 1,
-                base=settings.poll_base_seconds,
-                cap=settings.poll_cap_seconds,
-                jitter=0.0,
-            )
-            await store.run(
-                QueueStore.reschedule, record.video_id, next_attempt_at=now + delay
+            await _schedule_poll_retry(
+                store, settings, record.video_id, retry_from=now, attempt=record.attempts + 1
             )
             return
         logger.info(
@@ -694,15 +710,11 @@ async def _download_stage(
             timeout_s=settings.download_timeout_seconds,
         )
     except Exception:
-        now = time.time()
+        failed_at = time.time()
         logger.exception("audio download raised for %s", record.video_id)
-        delay = backoff_delay(
-            record.attempts + 1,
-            base=settings.poll_base_seconds,
-            cap=settings.poll_cap_seconds,
-            jitter=0.0,
+        await _schedule_poll_retry(
+            store, settings, record.video_id, retry_from=failed_at, attempt=record.attempts + 1
         )
-        await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
 
     if result.state is ProbeState.READY:
@@ -710,14 +722,8 @@ async def _download_stage(
             # A READY result without a path should not happen. Reschedule with
             # backoff rather than leaving the record immediately due again.
             logger.info("audio ready: video=%s path=None", record.video_id)
-            delay = backoff_delay(
-                record.attempts + 1,
-                base=settings.poll_base_seconds,
-                cap=settings.poll_cap_seconds,
-                jitter=0.0,
-            )
-            await store.run(
-                QueueStore.reschedule, record.video_id, next_attempt_at=now + delay
+            await _schedule_poll_retry(
+                store, settings, record.video_id, retry_from=now, attempt=record.attempts + 1
             )
             return None
         await store.run(QueueStore.reset_circuit, now=time.time())
@@ -919,13 +925,9 @@ async def _transcribe_stage(
         _remove_audio(compressed)
         return text
 
-    delay = backoff_delay(
-        record.attempts + 1,
-        base=settings.poll_base_seconds,
-        cap=settings.poll_cap_seconds,
-        jitter=0.0,
+    await _schedule_poll_retry(
+        store, settings, record.video_id, retry_from=now, attempt=record.attempts + 1
     )
-    await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
     return None
 
 

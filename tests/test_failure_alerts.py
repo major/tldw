@@ -146,7 +146,7 @@ async def test_circuit_alerts_survive_restart_and_precede_video_failures(
         assert await alerts.flush_failure_alert(settings, store, client)
         store.close()
         store = QueueStore(path)
-        assert await alerts.flush_failure_alert(settings, store, client)
+        assert await alerts.flush_failure_alert(settings, store, client) is None
         store.close()
 
     pause, resume, failure = [json.loads(req.content)["content"] for req in requests]
@@ -237,50 +237,6 @@ async def test_cancelled_alert_delivery_remains_pending(
             await alerts.flush_failure_alert(settings, queue_store, client)
     # Assert
     assert queue_store.next_failure_alert() is not None
-
-
-async def test_worker_alert_failure_cools_down(
-    tmp_path: Path, queue_store: QueueStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A failed notification is not retried during the 60-second cooldown."""
-    # Arrange
-    settings = make_settings(tmp_path, discord_alert_user_id=USER)
-    clock = [100.0]
-    attempts: list[float] = []
-    sleeps = 0
-
-    async def fail(*args: object, **kwargs: object) -> bool:
-        """Record a failed alert attempt."""
-        attempts.append(clock[0])
-        return False
-
-    async def advance(_delay: float) -> None:
-        """Advance without waiting and stop after two iterations."""
-        nonlocal sleeps
-        sleeps += 1
-        clock[0] += 59
-        if sleeps == 2:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(worker, "flush_failure_alert", fail)
-    monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
-    # Act
-    async with httpx2.AsyncClient() as client:
-        with pytest.raises(asyncio.CancelledError):
-            await worker._run_loop(
-                queue_store,
-                client,
-                settings,
-                sleep=advance,
-                download_audio=FakeDownload([]),
-                compress_audio=FakeCompress(),
-                transcribe=FakeTranscribe(),
-                analyze=FakeAnalyze(),
-                send=CountingSend(),
-                send_embeds=CountingSendEmbeds(),
-            )
-    # Assert
-    assert attempts == [100.0]
 
 
 def test_existing_database_gains_empty_outbox(tmp_path: Path) -> None:
@@ -568,10 +524,10 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
     assert "check billing" in alert.reason and "duration" not in alert.reason
 
 
-async def test_failed_delivery_then_idle_worker_flush(
+async def test_alert_loop_retries_legacy_webhook_after_cooldown(
     tmp_path: Path, queue_store: QueueStore
 ) -> None:
-    """A failed HTTP send stays pending and the idle worker sends it later."""
+    """Keep a failed delivery pending during cooldown, then retry and mark sent."""
     settings = make_settings(
         tmp_path,
         discord_alert_user_id=USER,
@@ -587,31 +543,26 @@ async def test_failed_delivery_then_idle_worker_flush(
         requests, [httpx2.Response(500), httpx2.Response(204)]
     )
 
-    async def stop(_delay: float) -> None:
-        """Stop after the idle iteration without waiting."""
-        raise asyncio.CancelledError
+    waits: list[float] = []
+
+    async def advance(delay: float) -> None:
+        """Observe the real delay and stop once the sender has no work left."""
+        waits.append(delay)
+        if len(waits) == 1:
+            assert len(requests) == 1
+            assert queue_store.next_failure_alert() is not None
+        else:
+            raise asyncio.CancelledError
 
     async with httpx2.AsyncClient(transport=transport) as client:
-        assert not await alerts.flush_failure_alert(
-            settings, queue_store, client, now=3
-        )
-        assert queue_store.next_failure_alert() is not None
         with pytest.raises(asyncio.CancelledError):
-            await worker._run_loop(
-                queue_store,
-                client,
-                settings,
-                sleep=stop,
-                download_audio=FakeDownload([]),
-                compress_audio=FakeCompress(),
-                transcribe=FakeTranscribe(),
-                analyze=FakeAnalyze(),
-                send=CountingSend(),
-                send_embeds=CountingSendEmbeds(),
-            )
+            await alerts.alert_loop(settings, queue_store, client, sleep=advance)
 
+    assert waits == [60.0, alerts.ALERT_POLL_SECONDS]
     assert queue_store.next_failure_alert() is None
-    payload = json.loads(requests[-1].content)
+    first, retry = requests
+    assert first.content == retry.content
+    payload = json.loads(retry.content)
     assert payload["content"].startswith(f"<@{USER}>")
     assert payload["allowed_mentions"] == {"parse": [], "users": [USER]}
     assert str(requests[-1].url).endswith("?wait=true")

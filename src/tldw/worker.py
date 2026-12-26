@@ -52,7 +52,7 @@ from tldw.audio import (
 )
 from tldw.audio import compress_audio as audio_compress
 from tldw.downloader import download_audio as audio_download
-from tldw.alerts import flush_failure_alert, record_failure
+from tldw.alerts import record_failure
 from tldw.backoff import backoff_delay
 from tldw.circuit import access_failure, blocked
 from tldw.config import Settings
@@ -217,11 +217,10 @@ async def _run_loop(
     """Run the serial drain loop.
 
     Process one due record per iteration, log per-record failures, and always
-    pace between records. If no record is due, wait for a signal, the next
-    record or cooldown deadline, or the fallback poll, whichever comes first.
+    pace between records. Alert delivery runs separately. If no record is due,
+    wait for a signal, the next record or cooldown deadline, or the fallback
+    poll, whichever comes first.
     """
-    next_alert_attempt_at = 0.0
-    cooldowns: dict[str, float] = {}
     drainable = (
         tuple(key for key, topic in registry.topics.items() if topic.webhook_url)
         if registry is not None
@@ -231,7 +230,7 @@ async def _run_loop(
     while True:
         if wakeup is not None:
             # SQLite covers all earlier signals. Keep any signal after this
-            # point, including one during alert delivery before the idle wait.
+            # point, before or during the idle wait.
             wakeup.clear()
         try:
             now = time.time()
@@ -318,13 +317,6 @@ async def _run_loop(
                     "Video processing failed.",
                     True,
                 )
-        if registry is not None:
-            await flush_failure_alert(
-                settings, store, client, registry=registry, cooldowns=cooldowns
-            )
-        elif time.monotonic() >= next_alert_attempt_at:
-            if not await flush_failure_alert(settings, store, client):
-                next_alert_attempt_at = time.monotonic() + 60.0
         if record is not None:
             await sleep(DEFAULT_RECORD_PACING)
             continue

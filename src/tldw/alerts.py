@@ -1,10 +1,11 @@
-"""Persist and deliver operational failures without affecting the pipeline."""
+"""Persist operational failures and drain them independently of the pipeline."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 
 import httpx2
@@ -15,6 +16,11 @@ from tldw.queue import CircuitAlert, FailureAlert, QueueRecord, QueueStore
 from tldw.topics import TopicRegistry
 
 logger = logging.getLogger(__name__)
+
+# Check for newly queued alerts this often when there is no deliverable work.
+ALERT_POLL_SECONDS: float = 5.0
+# Cool down failed routes for one minute before trying them again.
+ALERT_RETRY_SECONDS: float = 60.0
 
 
 def record_failure(
@@ -94,10 +100,10 @@ async def flush_failure_alert(
     *,
     registry: TopicRegistry | None = None,
     cooldowns: dict[str, float] | None = None,
-) -> bool:
-    """Attempt at most one pending alert, returning false when delivery fails."""
+) -> bool | None:
+    """Return True after sending, False on error, or None if no alert is due."""
     if not settings.discord_alert_user_id:
-        return True
+        return None
     current = time.monotonic()
     routes = (
         {
@@ -119,7 +125,7 @@ async def flush_failure_alert(
             topic_ids=eligible
         )
         if alert is None:
-            return True
+            return None
         await asyncio.wait_for(
             discord.send_alert(
                 client,
@@ -137,5 +143,33 @@ async def flush_failure_alert(
     except Exception as exc:
         logger.warning("could not deliver failure alert: %s", type(exc).__name__)
         if registry is not None and cooldowns is not None and alert is not None:
-            cooldowns[alert.topic_id] = current + 60.0
+            cooldowns[alert.topic_id] = current + ALERT_RETRY_SECONDS
         return False
+
+
+async def alert_loop(
+    settings: Settings,
+    store: QueueStore,
+    client: httpx2.AsyncClient,
+    *,
+    registry: TopicRegistry | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Drain the durable alert queue until cancelled, regardless of video progress.
+
+    Check immediately at startup, then poll when no alert is deliverable.
+    In legacy mode a failed attempt pauses the only route; in topic mode a
+    failed route cools down independently while other routes remain eligible.
+    The lifespan starts this loop only when alert delivery is configured.
+    """
+    cooldowns: dict[str, float] = {}
+    while True:
+        sent = await flush_failure_alert(
+            settings, store, client, registry=registry, cooldowns=cooldowns
+        )
+        if sent is True:
+            continue
+        if sent is False and registry is None:
+            await sleep(ALERT_RETRY_SECONDS)
+        else:
+            await sleep(ALERT_POLL_SECONDS)

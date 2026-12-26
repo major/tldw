@@ -1,11 +1,14 @@
-"""Offline coverage for durable operational alerts."""
+"""Offline coverage for durable operational alerts and their import boundary."""
 
 import asyncio
 import json
 import sqlite3
+import subprocess
+import sys
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from typing import Concatenate
 
@@ -41,6 +44,41 @@ async def _open_alert_store(path: Path) -> AsyncGenerator[AsyncQueueStore]:
         yield store
     finally:
         await store.close()
+
+
+def test_alert_import_does_not_load_discord_rendering() -> None:
+    """Importing the alert sender in a fresh process skips briefing rendering."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = dedent("""\
+        import sys
+        from pathlib import Path
+        import pytest_socket
+
+        pytest_socket.disable_socket()
+        source = Path(sys.argv[1])
+        sys.path.insert(0, str(source))
+
+        import tldw.alerts
+        assert Path(tldw.alerts.__file__).resolve() == source / "tldw" / "alerts.py"
+        forbidden = ("tldw.discord", "tldw.outputs", "tldw.prompts")
+        loaded = sorted(
+            name
+            for name in sys.modules
+            if any(
+                name == prefix or name.startswith(prefix + ".") for prefix in forbidden
+            )
+        )
+        assert not loaded, f"Alert import loaded briefing modules: {loaded}"
+        """)
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:

@@ -4,12 +4,15 @@ The pure helpers (``format_message`` and ``chunk_message``) are tested directly.
 ``send`` is driven through an ``httpx2.MockTransport`` that records every
 request and replays a scripted list of responses, so the retry and error paths
 are exercised without touching the network. The real ``asyncio.sleep`` is never
-used: retry tests inject a fake that records the delays.
+used: retry tests inject a fake that records the delays. A concurrent request
+checks that HTTP log suppression is limited to the webhook task.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable
 
 import httpx2
@@ -209,6 +212,37 @@ async def test_send_posts_to_webhook_url_with_wait_true() -> None:
     # Assert
     assert len(captured) == 1
     assert str(captured[0].url).endswith("?wait=true")
+
+
+async def test_send_hides_webhook_url_without_hiding_concurrent_http_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An ordinary HTTP request still logs while the webhook POST is in flight."""
+    webhook_started = asyncio.Event()
+    release_webhook = asyncio.Event()
+    unrelated_url = "https://unrelated.example/status"
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        """Hold the webhook open until the unrelated request has logged."""
+        if request.method == "POST":
+            webhook_started.set()
+            await release_webhook.wait()
+        return httpx2.Response(204)
+
+    transport = httpx2.MockTransport(respond)
+    with caplog.at_level(logging.INFO, logger="httpx2"):
+        async with (
+            httpx2.AsyncClient(transport=transport) as client,
+            asyncio.timeout(5),
+            asyncio.TaskGroup() as group,
+        ):
+            group.create_task(send(client, _WEBHOOK, "hello"))
+            await webhook_started.wait()
+            await client.get(unrelated_url)
+            release_webhook.set()
+
+    assert unrelated_url in caplog.text
+    assert _WEBHOOK not in caplog.text
 
 
 async def test_send_posts_json_with_content_key() -> None:

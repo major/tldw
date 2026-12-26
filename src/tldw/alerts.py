@@ -1,4 +1,4 @@
-"""Persist operational failures and drain them independently of the pipeline."""
+"""Drain persisted operational failures independently of the video pipeline."""
 
 from __future__ import annotations
 
@@ -13,45 +13,16 @@ import httpx2
 from tldw import discord
 from tldw.async_queue import AsyncQueueStore
 from tldw.config import Settings
-from tldw.queue import CircuitAlert, FailureAlert, QueueRecord, QueueStore
+from tldw.queue import CircuitAlert, FailureAlert, QueueStore
 from tldw.topics import TopicRegistry, resolve_saved_routes
 
-# Logger for alert persistence and delivery failures.
+# Logger for alert delivery failures.
 logger = logging.getLogger(__name__)
 
 # Check for newly queued alerts this often when there is no deliverable work.
 ALERT_POLL_SECONDS: float = 5.0
 # Cool down failed routes for one minute before trying them again.
 ALERT_RETRY_SECONDS: float = 60.0
-
-
-def record_failure(
-    store: QueueStore,
-    settings: Settings,
-    record: QueueRecord,
-    stage: str,
-    reason: str,
-    retrying: bool,
-    now: float | None = None,
-) -> None:
-    """Record an actual failure before changing the video's queue state.
-
-    Call from a synchronous queue operation. Retryable failures stay in
-    worker logs; only terminal failures create an alert row so a retrying
-    video does not post repeatedly to Discord.
-    """
-    if retrying or not settings.discord_alert_user_id:
-        return
-    try:
-        store.enqueue_failure_alert(record.video_id, stage, reason, retrying, now=now)
-    except Exception as exc:
-        logger.warning(
-            "could not persist failure alert: video=%s topic=%s stage=%s error=%s",
-            record.video_id,
-            record.topic_id,
-            stage,
-            type(exc).__name__,
-        )
 
 
 def _utc_time(timestamp: float) -> str:

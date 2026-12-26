@@ -46,7 +46,6 @@ from tldw.audio import (
 )
 from tldw.audio import compress_audio as audio_compress
 from tldw.downloader import download_audio as audio_download
-from tldw.alerts import record_failure
 from tldw.backoff import backoff_delay
 from tldw.circuit import access_failure, blocked
 from tldw.config import Settings
@@ -56,7 +55,7 @@ from tldw.discord import send_embeds as discord_send_embeds
 from tldw.outputs import Layout
 from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
 from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
-from tldw.queue import QueueRecord, QueueStore, TerminalState
+from tldw.queue import FailureAlertPolicy, QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry, resolve_saved_routes
 
@@ -480,8 +479,8 @@ def first_lines(text: str, n: int) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _record_terminal_failure(
-    store: QueueStore,
+async def _record_terminal_failure(
+    store: AsyncQueueStore,
     settings: Settings,
     record: QueueRecord,
     stage: str,
@@ -491,13 +490,16 @@ def _record_terminal_failure(
     detail: str | None,
     now: float,
 ) -> None:
-    """Record the alert and outcome without an alert lookup between them.
-
-    Alert persistence remains best effort: an outbox failure must not stop
-    the video from reaching its terminal state.
-    """
-    record_failure(store, settings, record, stage, reason, False, now)
-    store.mark_terminal(record.video_id, state, detail=detail)
+    """Finalize a general failure with a best-effort alert when enabled."""
+    await store.run(
+        QueueStore.mark_terminal,
+        record.video_id,
+        state,
+        detail=detail,
+        failure_alert=(stage, reason) if settings.discord_alert_user_id else None,
+        alert_policy=FailureAlertPolicy.BEST_EFFORT,
+        now=now,
+    )
 
 
 async def _process_record_audio(
@@ -546,8 +548,8 @@ async def _process_record_audio(
     # 48 hour give-up. Measured from enqueued_at, not the video's publish time:
     # the cutoff is about how long we have been trying, not how old the video is.
     if now - record.enqueued_at > settings.giveup_seconds:
-        await store.run(
-            _record_terminal_failure,
+        await _record_terminal_failure(
+            store,
             settings,
             record,
             "processing",
@@ -749,8 +751,8 @@ async def _download_stage(
         return None
 
     if result.state is ProbeState.UNAVAILABLE:
-        await store.run(
-            _record_terminal_failure,
+        await _record_terminal_failure(
+            store,
             settings,
             record,
             "download",
@@ -902,8 +904,8 @@ async def _transcribe_stage(
         )
         if not retrying:
             # Retrying cannot fix a permanent local or client error.
-            await store.run(
-                _record_terminal_failure,
+            await _record_terminal_failure(
+                store,
                 settings,
                 record,
                 "transcription",
@@ -941,8 +943,8 @@ async def _transcribe_stage(
         await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
     except openai.APIError:
-        await store.run(
-            _record_terminal_failure,
+        await _record_terminal_failure(
+            store,
             settings,
             record,
             "transcription",
@@ -1046,7 +1048,7 @@ async def _llm_and_send_stage(
         )
 
     async def _send_llm_error(line: str) -> None:
-        """Finalize the video with one queued alert or a plain notice."""
+        """Persist the required alert with DONE, or post a plain notice first."""
         alert = None
         if settings.discord_alert_user_id:
             alert = ("analysis", "Summary generation failed.")
@@ -1056,7 +1058,11 @@ async def _llm_and_send_stage(
                 await send(client, settings.discord_webhook_url, message)
         await store.run(
             QueueStore.mark_terminal,
-            record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert,
+            record.video_id,
+            TerminalState.DONE,
+            detail="llm_error",
+            failure_alert=alert,
+            alert_policy=FailureAlertPolicy.REQUIRED,
         )
 
     try:

@@ -10,6 +10,9 @@ wheels/
 .venv
 .worktrees/
 
+# Queue scheduler sidecar
+*.processing.lock
+
 # Test and coverage artifacts
 .coverage
 .coverage.*

@@ -23,6 +23,7 @@ from tldw.feed import VideoEntry
 from tldw.queue import (
     QueueStore,
     TerminalState,
+    inspect_routing_counts,
     open_store,
 )
 
@@ -61,6 +62,42 @@ def test_circuit_migration_restart_and_recovery(tmp_path: Path) -> None:
     assert recovered.last_success_at == 902
     assert store.next_due(now=902) == original
     store.close()
+
+
+def test_routing_counts_match_offline_inspection(tmp_path: Path) -> None:
+    """Count live outbox entries once on their own topics in both queue readers."""
+    path = tmp_path / "queue.sqlite3"
+    with closing(open_store(path)) as store:
+        store.enqueue(make_video_entry("pending-one"), topic_id="news")
+        store.enqueue(make_video_entry("pending-two"), topic_id="news")
+        store.enqueue(make_video_entry("failed"), topic_id="news")
+        store.mark_terminal(
+            "failed", TerminalState.GIVE_UP_AUDIO, failure_alert=("download", "error")
+        )
+        store.enqueue_failure_alert("failed", "compress", "error", False)
+        store.mark_failure_alert_sent("failed", "compress")
+        store.enqueue_failure_alert("missing-video", "download", "error", False)
+
+        store.open_circuit(
+            blocked_until=901, failure_count=1, reason="HTTP 429", now=1, topic_id="news"
+        )
+        opening_alert = store.next_circuit_alert(topic_ids=["news"])
+        assert opening_alert is not None
+        store.mark_circuit_alert_sent(opening_alert.id)
+        store.reset_circuit(now=902)
+        store.open_circuit(
+            blocked_until=1803,
+            failure_count=1,
+            reason="HTTP 429",
+            now=903,
+            topic_id="circuit-only",
+        )
+        runtime_counts = store.routing_counts()
+
+    assert runtime_counts == {"news": (2, 2), "circuit-only": (0, 1)}
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    assert inspect_routing_counts(path) == runtime_counts
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 def test_open_store_creates_db_file_when_missing(tmp_path: Path) -> None:

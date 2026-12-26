@@ -598,7 +598,7 @@ async def test_disabled_only_snapshot_routes_backlog_but_drops_callbacks(
     queue_store: QueueStore,
     has_saved_route: bool,
 ) -> None:
-    """With no active sources, only saved destinations permit drain tasks."""
+    """No active sources still allows saved routes and warns about stranded alerts."""
     # Arrange
     doc = json.loads(topic_file.read_text())
     for topic in doc["topics"].values():
@@ -610,6 +610,9 @@ async def test_disabled_only_snapshot_routes_backlog_but_drops_callbacks(
     queue_store.enqueue(make_video_entry("old-default"), topic_id="default")
     queue_store.enqueue(make_video_entry("old-second"), topic_id="second")
     queue_store.enqueue_failure_alert("old-second", "download", "failed", False)
+    queue_store.open_circuit(
+        blocked_until=901, failure_count=1, reason="HTTP 429", now=1, topic_id="removed"
+    )
     settings = make_settings(
         tmp_path,
         topics_file=topic_file,
@@ -639,7 +642,10 @@ async def test_disabled_only_snapshot_routes_backlog_but_drops_callbacks(
     warnings = {
         message for message in caplog.messages if message.startswith("unroutable backlog ")
     }
-    expected = {"unroutable backlog topic=second pending=1 alerts=1"}
+    expected = {
+        "unroutable backlog topic=removed pending=0 alerts=1",
+        "unroutable backlog topic=second pending=1 alerts=1",
+    }
     if not has_saved_route:
         expected.add("unroutable backlog topic=default pending=1 alerts=0")
     assert warnings == expected

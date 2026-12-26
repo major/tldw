@@ -79,9 +79,11 @@ short title and link notice.
    ```
 
    Remove the CSV from `.env` before this runtime-style validation. Check the
-   reported backlog references and retain the backup. This check covers pending
-   jobs and unsent alerts, not all terminal records; compare the recorded queue
-   counts separately.
+   reported backlog references and retain the backup. Like startup warnings,
+   preflight counts each pending video, unsent failure alert, and queued YouTube
+   circuit alert once, under its saved topic. Legacy retrying failure alerts are
+   excluded because startup discards them. Terminal videos themselves do not count;
+   compare the recorded queue counts separately.
 6. Start the topic-aware release with only the default topic enabled. Confirm
    the same persistent queue opened, compare pending and terminal jobs and
    unsent terminal alerts, and verify summaries and alerts reach the expected

@@ -91,19 +91,19 @@ def _enqueue_cached(
 
 
 class FakeDownload:
-    """Download fake that returns canned results in order.
+    """Download fake that returns results or raises exceptions in call order.
 
-    The sequence is consumed in call order; exhausting it raises so a test that
-    expects a single download cannot silently pass on an extra call.
+    Exhausting the sequence raises so a test that expects a single download
+    cannot silently pass on an extra call.
     """
 
     def __init__(
         self,
-        results: Sequence[DownloadResult],
+        results: Sequence[DownloadResult | Exception],
         *,
         order: list[str] | None = None,
     ) -> None:
-        """Initialize the canned results and argument tracking."""
+        """Initialize the canned outcomes and argument tracking."""
         self._results = list(results)
         self.call_count = 0
         self.last_url: str | None = None
@@ -121,7 +121,7 @@ class FakeDownload:
         timeout_s: float,
         dest_dir: Path,
     ) -> DownloadResult:
-        """Capture the download arguments and return the next canned result."""
+        """Capture the download arguments and replay the next canned outcome."""
         self.call_count += 1
         self.last_url = url
         self.include_live = include_live
@@ -131,7 +131,10 @@ class FakeDownload:
             self._order.append("download")
         if not self._results:
             raise AssertionError("FakeDownload has no result left")
-        return self._results.pop(0)
+        result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class FakeCompress:
@@ -524,6 +527,43 @@ async def test_process_record_audio_skips_download_and_compress_when_transcript_
     assert read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)["terminal_state"] == "DONE"
 
 
+async def test_unreadable_cached_transcript_reschedules_without_changing_checkpoints(
+    queue_store: QueueStore, tmp_path: Path,
+) -> None:
+    """A failed cached read backs off from the pass start without counting work."""
+    settings = make_settings(tmp_path, poll_base_seconds=30, poll_cap_seconds=90)
+    now = 1000.0
+    audio = tmp_path / "cached.webm"
+    audio.write_bytes(b"audio")
+    transcript = tmp_path / "missing.txt"
+    _enqueue_cached(
+        queue_store, tmp_path, now - 10, audio_path=audio, transcript_path=transcript
+    )
+    queue_store.mark_attempt(_VIDEO_ID, now=now - 5)
+    queue_store.mark_llm_attempt(_VIDEO_ID)
+    download = FakeDownload([])
+    transcribe = FakeTranscribe()
+    analyze = FakeAnalyze()
+    sender = CountingSend()
+
+    await _run_audio(
+        queue_store, settings, now=now, download=download,
+        compress=FakeCompress(), transcribe=transcribe, analyze=analyze,
+        sender=sender, embeds_sender=CountingSendEmbeds(),
+    )
+
+    assert queue_store.next_due(now=1089) is None
+    retry = _fetch(queue_store, 1090)
+    # Two recorded probes make this backoff use attempt three (120s, capped at 90s).
+    assert retry.next_attempt_at == 1090
+    assert retry.attempts == 2 and retry.last_attempt_at == now - 5
+    assert retry.llm_attempts == 1
+    assert retry.audio_path == str(audio)
+    assert retry.transcript_path == str(transcript)
+    assert audio.exists()
+    assert download.call_count == transcribe.call_count == analyze.calls == sender.calls == 0
+
+
 # ---------------------------------------------------------------------------
 # Download outcome classification
 # ---------------------------------------------------------------------------
@@ -751,6 +791,48 @@ async def test_process_record_audio_unavailable_marks_give_up(
     assert alert.current_terminal_state == "GIVE_UP_UNAVAILABLE"
 
 
+@pytest.mark.parametrize(
+    ("result", "due_at"),
+    [
+        pytest.param(RuntimeError("download raised"), 1180, id="exception-uses-fresh-time"),
+        pytest.param(
+            DownloadResult(ProbeState.READY, None, None), 1060, id="missing-path-uses-pass-start"
+        ),
+    ],
+)
+async def test_download_exception_or_missing_path_reschedules_one_probe(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    result: DownloadResult | Exception,
+    due_at: float,
+) -> None:
+    """Both outcomes use the probe attempt and update only the retry deadline."""
+    settings = make_settings(tmp_path, poll_base_seconds=30, poll_cap_seconds=200)
+    now = 1000.0
+    _enqueue(queue_store, now - 10)
+    queue_store.mark_attempt(_VIDEO_ID, now=now - 5)
+    queue_store.mark_llm_attempt(_VIDEO_ID)
+    queue_store.reschedule(_VIDEO_ID, rate_limit_streak=3)
+    download = FakeDownload([result])
+    compress = FakeCompress()
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: 1120))
+
+    await _run_audio(
+        queue_store, settings, now=now, download=download,
+        compress=compress, transcribe=FakeTranscribe(), analyze=FakeAnalyze(),
+        sender=CountingSend(), embeds_sender=CountingSendEmbeds(),
+    )
+
+    assert queue_store.next_due(now=due_at - 1) is None
+    retry = _fetch(queue_store, due_at)
+    assert retry.next_attempt_at == due_at
+    assert retry.attempts == 2 and retry.last_attempt_at == now
+    assert retry.llm_attempts == 1
+    assert retry.detail is None and retry.rate_limit_streak == 3
+    assert download.call_count == 1 and compress.call_count == 0
+
+
 async def test_timeout_does_not_block_next_video_or_later_success(
     queue_store: QueueStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -788,6 +870,7 @@ async def test_timeout_does_not_block_next_video_or_later_success(
     assert queue_store.next_due(now=1149) is None
     retry = _fetch(queue_store, 1150)
     assert retry.video_id == _VIDEO_ID and retry.detail == "download_timeout"
+    assert retry.next_attempt_at == 1150
     assert retry.attempts == 1
     await process(1150)
     assert queue_store.counts() == {"pending": 0, "DONE": 2}
@@ -965,16 +1048,20 @@ async def test_process_record_transcription_retry_preserves_audio_path(
     failure: Exception,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Retryable and unexpected transcription failures preserve the checkpoint."""
+    """Retryable and unexpected failures keep the checkpoint and probe count."""
     # Arrange
     settings = make_settings(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
         audio_dir=tmp_path / "audio",
         openai_api_key="sk-test",
+        poll_base_seconds=30,
+        poll_cap_seconds=200,
     )
     now = 1000.0
-    _enqueue(queue_store, now)
+    _enqueue(queue_store, now - 10)
+    queue_store.mark_attempt(_VIDEO_ID, now=now - 5)
+    queue_store.mark_llm_attempt(_VIDEO_ID)
     download = FakeDownload(
         [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
     )
@@ -998,13 +1085,12 @@ async def test_process_record_transcription_retry_preserves_audio_path(
 
     # Assert
     assert queue_store.counts() == {"pending": 1}
-    updated = queue_store.next_due(now=now + 100_000)
-    assert updated is not None
+    assert queue_store.next_due(now=1059) is None
+    updated = _fetch(queue_store, 1060)
+    assert updated.next_attempt_at == 1060
+    assert updated.attempts == 2 and updated.last_attempt_at == now
+    assert updated.llm_attempts == 1
     assert updated.audio_path == str(compressed)
-    # The next pass skips download and compress, so the streak-free retry
-    # cannot re-download the audio.
-    assert updated.next_attempt_at > now
-    assert updated.attempts == 1
     assert compressed.exists()
     assert sender.calls == embeds_sender.calls == 0
     assert "unexpected-secret" not in caplog.text

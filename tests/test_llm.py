@@ -12,8 +12,8 @@ from tldw.llm import (
     cap_bullets,
     format_layout,
 )
-from tldw.outputs import Layout
-from tldw.prompts import default_layout, trading_prompt
+from tldw.outputs import Layout, default_layout
+from tldw.prompts import trading_prompt
 from tldw.takeaways import (
     BULLET_MAX_CHARS,
     MAX_WATCH_ITEMS,

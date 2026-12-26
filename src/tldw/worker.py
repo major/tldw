@@ -50,8 +50,8 @@ from tldw.config import Settings
 from tldw.discord import build_takeaway_embeds, format_message
 from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
-from tldw.outputs import Layout
-from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
+from tldw.outputs import Layout, default_layout
+from tldw.prompts import ChannelBriefing, trading_prompt
 from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import FailureAlertPolicy, QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe

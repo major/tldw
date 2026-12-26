@@ -1,8 +1,11 @@
 """Exercise the worker's OpenCode backend without a live service."""
 
 import json
+import subprocess
+import sys
 from functools import partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+from textwrap import dedent
 
 import httpx2
 import pytest
@@ -17,12 +20,39 @@ from tldw.opencode import (
     TRANSCRIPT_LINE_WIDTH,
     _transcript_file,
 )
-from tldw.outputs import Layout
-from tldw.prompts import default_layout
+from tldw.outputs import Layout, default_layout
 from tldw.worker import _default_analyze_factory
 
 DENY_TOOLS = [{"action": "*", "resource": "*", "effect": "deny"}]
 EXPECTED_MODEL = {"providerID": "openai", "id": "gpt-6.2-sol", "variant": "medium"}
+
+
+def test_standalone_opencode_does_not_load_channel_prompts() -> None:
+    """Construct the default analyzer in isolation without the prompt manifest."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = dedent("""\
+        import sys
+        import pytest_socket
+
+        pytest_socket.disable_socket()
+        sys.path.insert(0, sys.argv[1])
+        from tldw.config import Settings
+        from tldw.opencode import OpenCodeAnalyzer
+
+        OpenCodeAnalyzer(Settings.model_construct(), system_prompt="Standalone guidance.")
+        assert "tldw.prompts" not in sys.modules, "OpenCode loaded channel prompts"
+        """)
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(source)],
+        cwd=source.parent,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _custom_layout() -> Layout:

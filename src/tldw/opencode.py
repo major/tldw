@@ -15,10 +15,9 @@ from uuid import uuid4
 import httpx2
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from tldw import prompts
 from tldw.config import Settings
 from tldw.llm import SHARED_INSTRUCTIONS, cap_bullets, format_layout, limit_transcript
-from tldw.outputs import Layout, TakeawaysSection
+from tldw.outputs import Layout, TakeawaysSection, default_layout
 
 AGENT = "tldw-transcript"
 # OpenCode stores the selected model separately from the primary agent.
@@ -156,10 +155,10 @@ class OpenCodeAnalyzer:
     def __init__(
         self, settings: Settings, *, system_prompt: str, layout: Layout | None = None
     ) -> None:
-        """Keep the configured settings, topic instructions, and output layout."""
+        """Keep the settings and topic instructions; use the built-in layout if omitted."""
         self._settings = settings
         self._system_prompt = system_prompt
-        self._layout = layout or prompts.default_layout()
+        self._layout = layout if layout is not None else default_layout()
         self._schema = json.dumps(self._layout.response_model.model_json_schema())
 
     async def analyze(self, transcript: str, *, video_id: str, title: str) -> BaseModel:

@@ -34,11 +34,11 @@ from helpers import (
     never_sleep,
     read_titles,
 )
-from tldw import _version
+from tldw import _version, worker
 from tldw.app import _renewal_loop, create_app, renewal_delay
 from tldw.config import Settings
 from tldw.feed import VideoEntry
-from tldw.queue import TerminalState, open_store
+from tldw.queue import QueueRecord, TerminalState, open_store
 
 
 @pytest.fixture
@@ -996,26 +996,92 @@ def test_notify_enqueues_entries_into_queue_store(
     }
 
 
+@pytest.mark.parametrize("trigger", ["idle", "going-idle", "poll"])
+async def test_idle_transcript_worker_picks_up_new_work(
+    tmp_path: Path,
+    multi_entry_payload: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    """Process work committed during the idle wait or just before it starts."""
+    settings = make_settings(
+        tmp_path,
+        hub_secret=_HMAC_SECRET,
+        discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        openai_api_key="sk-test",
+        audio_dir=tmp_path / "audio",
+        audio_download_delay_seconds=0,
+    )
+    app = create_app(settings)
+    checked_queue = asyncio.Event()
+    allow_idle = asyncio.Event()
+    processed: asyncio.Queue[str] = asyncio.Queue()
+
+    async def flush_alert(*args: object, **kwargs: object) -> bool:
+        """Optionally pause the worker between its empty lookup and idle wait."""
+        checked_queue.set()
+        if trigger == "going-idle":
+            await allow_idle.wait()
+        return True
+
+    async def process_record(record: QueueRecord, *args: object, **kwargs: object) -> None:
+        """Observe the row selected by the real worker without doing media I/O."""
+        processed.put_nowait(record.video_id)
+
+    monkeypatch.setattr(worker, "flush_failure_alert", flush_alert)
+    monkeypatch.setattr(worker, "_process_record_audio", process_record)
+
+    if trigger == "poll":
+        monkeypatch.setattr(worker, "DEFAULT_EMPTY_QUEUE_SLEEP", 0)
+
+    async with app.router.lifespan_context(app):
+        await asyncio.wait_for(checked_queue.wait(), timeout=2)
+        if trigger == "poll":
+            # A separate writer cannot set the app's event.
+            store = open_store(settings.queue_file)
+            try:
+                assert store.enqueue(make_video_entry("persisted"))
+            finally:
+                store.close()
+            expected = {"persisted"}
+        else:
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                response = await client.post(
+                    "/pubsub/callback",
+                    content=multi_entry_payload,
+                    headers={"X-Hub-Signature": _sign(multi_entry_payload)},
+                )
+            assert response.status_code == 200
+            expected = {"v_Fixture1AAAAA", "v_Fixture2AAAAA"}
+        allow_idle.set()
+        assert await asyncio.wait_for(processed.get(), timeout=2) in expected
+        task = app.state.transcript_task
+
+    assert task.cancelled()
+
+
 def test_notify_duplicate_delivery_enqueues_once(
     tmp_path: Path,
     multi_entry_payload: bytes,
 ) -> None:
-    """The same delivery twice still inserts one row per video."""
-    # Arrange
+    """A duplicate delivery neither adds rows nor signals the worker again."""
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
     headers = {"X-Hub-Signature": _sign(multi_entry_payload)}
 
-    # Act
     with TestClient(app) as client:
         client.post(
             "/pubsub/callback", content=multi_entry_payload, headers=headers
         )
+        assert app.state.transcript_wakeup.is_set()
+        app.state.transcript_wakeup.clear()
         client.post(
             "/pubsub/callback", content=multi_entry_payload, headers=headers
         )
+        assert not app.state.transcript_wakeup.is_set()
 
-    # Assert
     store = open_store(settings.queue_file)
     try:
         assert store.counts() == {"pending": 2}
@@ -1030,13 +1096,14 @@ def test_notify_enqueue_failure_still_returns_200(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A queue failure is logged but the delivery still returns 200."""
+    """A queue failure is logged and acknowledged without signaling work."""
     # Arrange
     settings = make_settings(tmp_path, hub_secret=_HMAC_SECRET)
     app = create_app(settings)
     headers = {"X-Hub-Signature": _sign(multi_entry_payload)}
 
-    def _boom(entry: VideoEntry) -> None:
+    def _boom(entry: VideoEntry, **kwargs: object) -> bool:
+        """Simulate an enqueue that cannot commit its row."""
         raise RuntimeError("queue is down")
 
     # Act
@@ -1046,6 +1113,7 @@ def test_notify_enqueue_failure_still_returns_200(
             response = client.post(
                 "/pubsub/callback", content=multi_entry_payload, headers=headers
             )
+        assert not app.state.transcript_wakeup.is_set()
 
     # Assert
     assert response.status_code == 200

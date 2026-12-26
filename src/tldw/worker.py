@@ -8,7 +8,9 @@ OpenAI, and posting the takeaways to Discord.
 The design is deliberately serial. One worker, one record, one YouTube request
 at a time is the main defense against rate limiting: a burst of notifications
 for a freshly published batch of videos cannot thunder the extractor. A small
-pacing sleep between records adds a second layer for a full backlog.
+pacing sleep between records adds a second layer for a full backlog. An idle
+worker rechecks SQLite when signaled, when a deadline arrives, or periodically
+if no notification arrives.
 
 Crash safety comes from ordering. Before the blocking download runs, the
 record's attempt count and last-attempt time are written to disk, and each
@@ -68,8 +70,7 @@ __all__ = ["transcript_loop"]
 
 logger = logging.getLogger(__name__)
 
-# Seconds to sleep when the queue is empty. Long enough to avoid busy-waiting,
-# short enough to feel responsive when a new video arrives.
+# Maximum idle wait between SQLite checks, even without a callback signal.
 DEFAULT_EMPTY_QUEUE_SLEEP: float = 60.0
 # Per-record pacing. The serial design is the main rate-limit defense; this is
 # the secondary pacing for a full backlog.
@@ -148,6 +149,7 @@ async def transcript_loop(
     transcribe: TranscribeFn | None = None,
     registry: TopicRegistry | None = None,
     channel_prompts: Mapping[str, ChannelBriefing] | None = None,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
     """Drain the queue forever, one record at a time, until cancelled.
 
@@ -160,6 +162,7 @@ async def transcript_loop(
     fakes through the keyword arguments. The default ``sleep`` is
     ``asyncio.sleep``. Production analysis selects briefing instructions for
     each queued video. The other seams are resolved from settings at startup.
+    When supplied, ``wakeup`` lets an idle worker recheck SQLite early.
     """
     if not (
         any(t.webhook_url for t in registry.topics.values())
@@ -191,6 +194,7 @@ async def transcript_loop(
         send_embeds=send_embeds,
         registry=registry,
         channel_prompts=channel_prompts,
+        wakeup=wakeup,
     )
 
 
@@ -208,14 +212,13 @@ async def _run_loop(
     send_embeds: SendEmbedsFn,
     registry: TopicRegistry | None = None,
     channel_prompts: Mapping[str, ChannelBriefing] | None = None,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
     """Run the serial drain loop.
 
-    Each iteration pulls the oldest due record from the supplied store and hands
-    it to ``_process_record_audio`` with the shared seams, then sleeps the
-    per-record pacing. An empty queue sleeps the long empty-queue interval. A
-    per-record exception is logged and the loop moves on, so one bad record can
-    never kill the worker.
+    Process one due record per iteration, log per-record failures, and always
+    pace between records. If no record is due, wait for a signal, the next
+    record or cooldown deadline, or the fallback poll, whichever comes first.
     """
     next_alert_attempt_at = 0.0
     cooldowns: dict[str, float] = {}
@@ -226,15 +229,25 @@ async def _run_loop(
     )
 
     while True:
+        if wakeup is not None:
+            # SQLite covers all earlier signals. Keep any signal after this
+            # point, including one during alert delivery before the idle wait.
+            wakeup.clear()
         try:
             now = time.time()
-            record = store.next_due(
-                now, topic_ids=drainable, cached_only=blocked(store, now)
-            )
+            cooldown_until = store.read_circuit().blocked_until
+            cooling_down = now < cooldown_until
+            record = store.next_pending(topic_ids=drainable, cached_only=cooling_down)
         except Exception:
-            logger.exception("queue next_due raised")
+            logger.exception("queue lookup raised")
             await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
             continue
+
+        next_check_at = cooldown_until if cooling_down else None
+        if record is not None and record.next_attempt_at > now:
+            if next_check_at is None or record.next_attempt_at < next_check_at:
+                next_check_at = record.next_attempt_at
+            record = None
 
         if record is not None:
             try:
@@ -312,9 +325,21 @@ async def _run_loop(
         elif time.monotonic() >= next_alert_attempt_at:
             if not await flush_failure_alert(settings, store, client):
                 next_alert_attempt_at = time.monotonic() + 60.0
-        await sleep(
-            DEFAULT_EMPTY_QUEUE_SLEEP if record is None else DEFAULT_RECORD_PACING
-        )
+        if record is not None:
+            await sleep(DEFAULT_RECORD_PACING)
+            continue
+
+        delay = DEFAULT_EMPTY_QUEUE_SLEEP
+        if next_check_at is not None:
+            delay = min(delay, max(0.0, next_check_at - time.time()))
+        if wakeup is None:
+            await sleep(delay)
+        else:
+            try:
+                async with asyncio.timeout(delay):
+                    await wakeup.wait()
+            except TimeoutError:
+                pass
 
 
 def first_lines(text: str, n: int) -> list[str]:

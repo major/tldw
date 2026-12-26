@@ -12,7 +12,7 @@ Enqueue is idempotent. A video is keyed by ``video_id`` and inserted with
 ``INSERT OR IGNORE``, so the hub delivering the same notification twice, or a
 renewal and a fresh notification racing, only ever produces one row. Records
 start with a terminal state of NULL, meaning "pending"; once the worker resolves
-a video it stamps a ``TerminalState`` so ``next_due`` stops returning it.
+a video it stamps a ``TerminalState`` so pending lookups stop returning it.
 
 Threading rule: every method here runs on the event-loop thread only. The
 worker calls store methods before and after ``asyncio.to_thread(probe...)``,
@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 
 # The videos table is the whole queue. ``terminal_state`` is NULL while a video
 # is still pending and holds a TerminalState value once resolved. The partial
-# index covers only pending rows, which is exactly the set next_due scans, so
+# index covers only pending rows, which is exactly the set the lookups scan, so
 # it stays small even as completed history grows. ``rate_limit_streak`` is
 # retained for historical rows; new 429s are tracked by the shared circuit.
 # ``audio_path`` holds the path to the compressed audio file on disk once the
@@ -403,26 +403,47 @@ class QueueStore:
     ) -> QueueRecord | None:
         """Return the oldest pending record due at or before ``now``, else None."""
         self._ensure_open()
-        if now is None:
-            now = time.time()
+        return self._select_pending(
+            due_by=time.time() if now is None else now,
+            topic_ids=topic_ids,
+            cached_only=cached_only,
+        )
+
+    def next_pending(
+        self, *, topic_ids: Collection[str] | None = None, cached_only: bool = False
+    ) -> QueueRecord | None:
+        """Return the earliest eligible pending record, even if not due yet."""
+        self._ensure_open()
+        return self._select_pending(
+            due_by=None, topic_ids=topic_ids, cached_only=cached_only
+        )
+
+    def _select_pending(
+        self,
+        *,
+        due_by: float | None,
+        topic_ids: Collection[str] | None,
+        cached_only: bool,
+    ) -> QueueRecord | None:
+        """Find the first eligible row in the open store, with an optional due cutoff."""
         if topic_ids is not None and not topic_ids:
             return None
-        topic_filter = (
-            ""
-            if topic_ids is None
-            else (" AND topic_id IN (" + ",".join("?" for _ in topic_ids) + ")")
-        )
-        cache_filter = (
-            " AND (audio_path IS NOT NULL OR transcript_path IS NOT NULL)"
-            if cached_only else ""
-        )
+        filters = ["terminal_state IS NULL"]
+        params: list[object] = []
+        if due_by is not None:
+            filters.append("next_attempt_at <= ?")
+            params.append(due_by)
+        if topic_ids is not None:
+            placeholders = ",".join("?" for _ in topic_ids)
+            filters.append(f"topic_id IN ({placeholders})")
+            params.extend(topic_ids)
+        if cached_only:
+            filters.append("(audio_path IS NOT NULL OR transcript_path IS NOT NULL)")
         row = self._conn.execute(
-            "SELECT * FROM videos "
-            "WHERE terminal_state IS NULL AND next_attempt_at <= ? "
-            + topic_filter
-            + cache_filter
+            "SELECT * FROM videos WHERE "
+            + " AND ".join(filters)
             + " ORDER BY next_attempt_at LIMIT 1",
-            (now, *(topic_ids or ())),
+            params,
         ).fetchone()
         if row is None:
             return None

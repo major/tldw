@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tldw.queue import open_store
+
 
 def test_missing_queue_is_not_created(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A requested missing database fails without creating it."""
@@ -21,22 +23,74 @@ def test_missing_queue_is_not_created(tmp_path: Path, monkeypatch: pytest.Monkey
     assert not database.exists()
 
 
-def test_legacy_queue_is_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reading a legacy queue does not migrate or alter it."""
+@pytest.mark.parametrize("has_failure_outbox", [False, True])
+def test_legacy_queue_is_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    has_failure_outbox: bool,
+) -> None:
+    """Inspect pre-topic queues without migrations or counting old retrying alerts."""
     from tldw.validate_config import main
 
-    # Arrange
+    # Arrange: neither fixture has topic IDs or a circuit outbox.
     database = tmp_path / "queue.sqlite"
-    with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE videos (video_id TEXT, terminal_state TEXT)")
-        db.execute("CREATE TABLE failure_alerts (video_id TEXT, sent_at REAL)")
-        db.execute("INSERT INTO videos VALUES ('one', NULL)")
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute(
+            "CREATE TABLE videos (video_id TEXT PRIMARY KEY, url TEXT NOT NULL, "
+            "channel_id TEXT NOT NULL, channel_name TEXT NOT NULL, title TEXT NOT NULL, "
+            "published TEXT, enqueued_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+            "last_attempt_at REAL, next_attempt_at REAL NOT NULL, transcript_path TEXT, "
+            "terminal_state TEXT, detail TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO videos (video_id, url, channel_id, channel_name, title, "
+            "enqueued_at, next_attempt_at, terminal_state) "
+            "VALUES (?, 'url', 'channel', 'name', 'title', 1, 1, ?)",
+            [("pending", None), ("failed", "GIVE_UP_AUDIO")],
+        )
+        if has_failure_outbox:
+            db.execute(
+                "CREATE TABLE failure_alerts (video_id TEXT NOT NULL, stage TEXT NOT NULL, "
+                "reason TEXT NOT NULL, retrying INTEGER NOT NULL, created_at REAL NOT NULL, "
+                "sent_at REAL, PRIMARY KEY (video_id, stage))"
+            )
+            db.executemany(
+                "INSERT INTO failure_alerts VALUES ('failed', ?, 'error', ?, 1, ?)",
+                [("old-retry", 1, None), ("sent", 0, 2), ("unsent", 0, None)],
+            )
     before = database.read_bytes()
     monkeypatch.delenv("TLDW_TOPICS_FILE", raising=False)
-    # Act
+
+    # Act and assert: preflight must match startup, which can migrate its own copy.
     main(["--queue-file", str(database)])
-    # Assert
-    assert database.read_bytes() == before
+    expected_alerts = int(has_failure_outbox)
+    assert f"{1 + expected_alerts} backlog reference(s)" in capsys.readouterr().out
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {database.name: before}
+    runtime_copy = tmp_path / "runtime.sqlite"
+    runtime_copy.write_bytes(before)
+    with closing(open_store(runtime_copy)) as store:
+        assert store.routing_counts() == {"default": (1, expected_alerts)}
+
+
+def test_missing_queue_schema_exits_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unrelated SQLite database fails with a safe schema error and no writes."""
+    from tldw.validate_config import main
+
+    database = tmp_path / "private-marker.sqlite"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE videos (video_id TEXT, private_marker TEXT)")
+    before = database.read_bytes()
+    monkeypatch.delenv("TLDW_TOPICS_FILE", raising=False)
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--queue-file", str(database)])
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err == "Configuration error: queue: missing required videos schema\n"
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {database.name: before}
 
 
 def test_compare_legacy_allows_csv_only_in_preflight(
@@ -123,9 +177,9 @@ def test_malformed_legacy_file_exits_safely(
     assert "private-source-marker" not in error
 
 
-@pytest.mark.parametrize("case", ["missing", "disabled", "wal"])
+@pytest.mark.parametrize("case", ["missing", "disabled", "wal", "wal_via_symlink"])
 def test_queue_topic_references_and_read_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
 ) -> None:
     """Check missing topics, disabled destinations, and WAL refusal without writes."""
     from tldw.validate_config import main
@@ -137,14 +191,18 @@ def test_queue_topic_references_and_read_only(
         "    prompt: {builtin: trading}\n    discord: {webhook_env: WEBHOOK}\n"
     )
     database = tmp_path / "queue.sqlite"
-    with sqlite3.connect(database) as db:
+    with closing(sqlite3.connect(database)) as db, db:
         db.execute("CREATE TABLE videos (video_id TEXT, terminal_state TEXT, topic_id TEXT)")
         db.execute(
             "INSERT INTO videos VALUES ('one', NULL, ?)",
             ("absent" if case == "missing" else "default",),
         )
-    if case == "wal":
+    if case.startswith("wal"):
         (tmp_path / "queue.sqlite-wal").write_bytes(b"sentinel")
+    if case == "wal_via_symlink":
+        alias = tmp_path / "alias.sqlite"
+        alias.symlink_to(database)
+        database = alias
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     monkeypatch.setenv("TLDW_TOPICS_FILE", str(path))
     monkeypatch.setenv("WEBHOOK", "secret-value")
@@ -155,6 +213,10 @@ def test_queue_topic_references_and_read_only(
     else:
         with pytest.raises(SystemExit):
             main(["--queue-file", str(database)])
+        diagnostic = (
+            "WAL exists" if case.startswith("wal") else "backlog references a missing topic"
+        )
+        assert diagnostic in capsys.readouterr().err
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
@@ -192,3 +254,36 @@ def test_legacy_preflight_rejects_nondefault_backlog(
     assert error.value.code == 1
     assert "nondefault backlog requires topic configuration" in capsys.readouterr().err
     assert database.read_bytes() == before
+
+
+def test_circuit_only_backlog_requires_saved_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A circuit alert with no videos blocks preflight until its topic can drain."""
+    from tldw.validate_config import main
+
+    database = tmp_path / "queue.sqlite"
+    with closing(open_store(database)) as store:
+        store.open_circuit(
+            blocked_until=901, failure_count=1, reason="HTTP 429", now=1, topic_id="news"
+        )
+    topics = tmp_path / "topics.yml"
+    topics.write_text(
+        "version: 1\ntopics:\n"
+        "  default: {enabled: false, channels: [], prompt: {builtin: trading}, "
+        "discord: {webhook_env: WEBHOOK_DEFAULT}}\n"
+        "  news: {enabled: false, channels: [], prompt: {builtin: trading}, "
+        "discord: {webhook_env: WEBHOOK_NEWS}}\n"
+    )
+    monkeypatch.setenv("TLDW_TOPICS_FILE", str(topics))
+    monkeypatch.delenv("TLDW_CHANNEL_IDS", raising=False)
+    monkeypatch.delenv("WEBHOOK_NEWS", raising=False)
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--queue-file", str(database)])
+    assert exc.value.code == 1
+    assert "backlog for topic news is blocked by a missing destination" in capsys.readouterr().err
+
+    monkeypatch.setenv("WEBHOOK_NEWS", "https://example.test/news")
+    main(["--queue-file", str(database)])
+    assert "1 backlog reference(s)" in capsys.readouterr().out

@@ -3,53 +3,30 @@
 from __future__ import annotations
 
 import argparse
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from tldw.config import Settings, resolve_channel_ids
 from tldw.prompts import PromptsConfigError, load_channel_prompts
+from tldw.queue import QueueInspectionError, inspect_routing_counts
 from tldw.topics import TopicConfigError, TopicRegistry, load_topics
 
 
 def _check_queue(path: Path, registry: TopicRegistry | None) -> int:
-    """Inspect pending videos and unsent alerts using a read-only connection."""
-    # Immutable mode cannot read a WAL, so refuse it instead of missing backlog.
-    if Path(f"{path}-wal").exists():
-        raise TopicConfigError("queue: WAL exists; checkpoint the database before inspection")
-    try:
-        uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(videos)")}
-            if not {"video_id", "terminal_state"} <= columns:
-                raise TopicConfigError("queue: missing required videos schema")
-            topic = "COALESCE(v.topic_id, 'default')" if "topic_id" in columns else "'default'"
-            tables = {
-                row[0]
-                for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-            pending = f"SELECT {topic} FROM videos v WHERE v.terminal_state IS NULL"
-            if "failure_alerts" in tables:
-                pending += (
-                    f" UNION ALL SELECT {topic} FROM failure_alerts a "
-                    "JOIN videos v ON v.video_id = a.video_id WHERE a.sent_at IS NULL"
-                )
-            references = [row[0] for row in db.execute(pending)]
-    except sqlite3.Error:
-        raise TopicConfigError("queue: cannot read requested database or schema") from None
-    if registry is None and any(topic_id != "default" for topic_id in references):
+    """Check that each topic with backlog can route, and return the reference total."""
+    counts = inspect_routing_counts(path)
+    if registry is None and any(topic_id != "default" for topic_id in counts):
         raise TopicConfigError("queue: nondefault backlog requires topic configuration")
     if registry is not None:
-        for topic_id in references:
+        for topic_id in counts:
             if topic_id not in registry.topics:
                 raise TopicConfigError("queue: backlog references a missing topic")
             if not registry.topics[topic_id].webhook_url:
                 raise TopicConfigError(
                     f"queue: backlog for topic {topic_id} is blocked by a missing destination"
                 )
-    return len(references)
+    return sum(pending + alerts for pending, alerts in counts.values())
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -106,7 +83,7 @@ def main(argv: list[str] | None = None) -> None:
         exc = sys.exception()
         message = (
             str(exc)
-            if isinstance(exc, (TopicConfigError, PromptsConfigError))
+            if isinstance(exc, (TopicConfigError, PromptsConfigError, QueueInspectionError))
             else "invalid configuration or unreadable file"
         )
         parser.exit(1, f"Configuration error: {message}\n")

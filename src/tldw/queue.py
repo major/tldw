@@ -40,6 +40,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Collection, Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -54,6 +55,8 @@ __all__ = [
     "QueueStore",
     "YouTubeCircuit",
     "CircuitAlert",
+    "QueueInspectionError",
+    "inspect_routing_counts",
     "open_store",
 ]
 
@@ -129,6 +132,58 @@ _MIGRATIONS = (
     "ALTER TABLE videos ADD COLUMN llm_attempts INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE videos ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
 )
+
+
+class QueueInspectionError(ValueError):
+    """A safe diagnostic for a queue whose backlog cannot be inspected."""
+
+
+def _routing_counts(db: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+    """Group pending videos and pending alerts by saved topic in SQLite.
+
+    Each tuple is (pending videos, pending alerts). An undelivered circuit
+    transition contributes one alert on its own topic, without a video join.
+    """
+    video_columns = {row[1] for row in db.execute("PRAGMA table_info(videos)")}
+    if not {"video_id", "terminal_state"} <= video_columns:
+        raise QueueInspectionError("queue: missing required videos schema")
+    topic = "COALESCE(v.topic_id, 'default')" if "topic_id" in video_columns else "'default'"
+    counts = [
+        f"SELECT {topic} AS topic_id, COUNT(*) AS pending, 0 AS alerts FROM videos v "
+        f"WHERE v.terminal_state IS NULL GROUP BY {topic}"
+    ]
+    failure_columns = {row[1] for row in db.execute("PRAGMA table_info(failure_alerts)")}
+    if failure_columns:
+        # Match the purge on QueueStore open without deleting anything offline.
+        terminal_only = " AND a.retrying IS NOT 1" if "retrying" in failure_columns else ""
+        counts.append(
+            f"SELECT {topic}, 0, COUNT(*) FROM failure_alerts a "
+            "JOIN videos v ON v.video_id = a.video_id WHERE a.sent_at IS NULL"
+            f"{terminal_only} GROUP BY {topic}"
+        )
+    if db.execute("PRAGMA table_info(youtube_alerts)").fetchone() is not None:
+        counts.append("SELECT topic_id, 0, COUNT(*) FROM youtube_alerts GROUP BY topic_id")
+    grouped = " UNION ALL ".join(counts)
+    return {
+        topic_id: (pending, alerts)
+        for topic_id, pending, alerts in db.execute(
+            f"SELECT topic_id, SUM(pending), SUM(alerts) FROM ({grouped}) GROUP BY topic_id"
+        )
+    }
+
+
+def inspect_routing_counts(path: Path) -> dict[str, tuple[int, int]]:
+    """Read per-topic backlog counts from a stable offline snapshot without migrating it."""
+    resolved = path.resolve()
+    # Immutable mode cannot read a WAL; check both the requested and opened path.
+    if any(Path(f"{candidate}-wal").exists() for candidate in (path, resolved)):
+        raise QueueInspectionError("queue: WAL exists; checkpoint the database before inspection")
+    try:
+        uri = resolved.as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            return _routing_counts(db)
+    except sqlite3.Error:
+        raise QueueInspectionError("queue: cannot read requested database or schema") from None
 
 
 class TerminalState(StrEnum):
@@ -853,17 +908,9 @@ class QueueStore:
         )
 
     def routing_counts(self) -> dict[str, tuple[int, int]]:
-        """Return pending video and unsent alert counts by saved topic."""
+        """Return (pending videos, pending alerts) for each saved topic with backlog."""
         self._ensure_open()
-        rows = self._conn.execute(
-            "SELECT topic_id, SUM(pending) AS pending, SUM(alerts) AS alerts FROM ("
-            "SELECT topic_id, COUNT(*) AS pending, 0 AS alerts FROM videos "
-            "WHERE terminal_state IS NULL GROUP BY topic_id UNION ALL "
-            "SELECT v.topic_id, 0, COUNT(*) FROM failure_alerts a "
-            "JOIN videos v ON v.video_id = a.video_id WHERE a.sent_at IS NULL "
-            "GROUP BY v.topic_id) GROUP BY topic_id"
-        ).fetchall()
-        return {row["topic_id"]: (row["pending"], row["alerts"]) for row in rows}
+        return _routing_counts(self._conn)
 
     def mark_failure_alert_sent(
         self, video_id: str, stage: str, *, now: float | None = None

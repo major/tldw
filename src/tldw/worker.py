@@ -1,23 +1,14 @@
 """Background worker that drains the transcript queue.
 
-This module is the heartbeat of the transcript pipeline. It runs forever,
-pulling one record at a time out of the SQLite queue, downloading the video's
-audio track with yt-dlp, compressing it with ffmpeg, transcribing it with
-OpenAI, and posting the takeaways to Discord.
+One scheduler claims a bounded number of SQLite jobs and overlaps ffmpeg,
+transcription, analysis, and delivery across jobs. Downloads and recovery probes
+use one slot with a pause between probes and a shared YouTube cooldown. An idle
+scheduler rechecks SQLite when signaled, when a deadline arrives, or on a poll.
 
-The design is deliberately serial. One worker, one record, one YouTube request
-at a time is the main defense against rate limiting: a burst of notifications
-for a freshly published batch of videos cannot thunder the extractor. A small
-pacing sleep between records adds a second layer for a full backlog. An idle
-worker rechecks SQLite when signaled, when a deadline arrives, or periodically
-if no notification arrives.
-
-Crash safety comes from ordering. Before the blocking download runs, the
-record's attempt count and last-attempt time are written to disk, and each
-stage's artifact (compressed audio, then the ``.txt`` transcript) is persisted
-before the next stage runs. If the process is killed mid-stage, the row is
-already rescheduled and will resume at the last completed artifact instead of
-being stuck as if the attempt never happened.
+Before a download starts, its attempt is recorded. Compressed audio and the
+transcript are checkpointed before the next stage starts and before the prior
+artifact is removed. A new scheduler can recover claims and continue from those
+checkpoints after a shutdown or crash.
 
 The queue caches the transcript path on the record. Once the ``.txt``
 transcript is on disk, later passes skip download, compress, and transcribe and
@@ -36,8 +27,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx2
 from pydantic import BaseModel
@@ -74,9 +67,15 @@ logger = logging.getLogger(__name__)
 
 # Maximum idle wait between SQLite checks, even without a callback signal.
 DEFAULT_EMPTY_QUEUE_SLEEP: float = 60.0
-# Per-record pacing. The serial design is the main rate-limit defense; this is
-# the secondary pacing for a full backlog.
+# Minimum pause between completed YouTube probes and the next probe.
 DEFAULT_RECORD_PACING: float = 5.0
+# Unclaimed backlog remains in SQLite, not in an unbounded task queue.
+_MAX_IN_FLIGHT = 4
+# Per-stage caps keep CPU and remote provider usage bounded.
+_MAX_COMPRESSIONS = 1
+_MAX_TRANSCRIPTIONS = 2
+_MAX_ANALYSES = 2
+_MAX_DELIVERIES = 2
 # 🧭 Total takeaway LLM calls per record, counting the first try. Transient
 # failures reschedule until this many calls have run; the last failure then
 # posts an error notice instead of retrying again.
@@ -157,12 +156,10 @@ async def transcript_loop(
     channel_prompts: Mapping[str, ChannelBriefing] | None = None,
     wakeup: asyncio.Event | None = None,
 ) -> None:
-    """Drain the queue forever, one record at a time, until cancelled.
+    """Run the bounded pipeline until cancelled, or skip if not configured.
 
-    Mirrors the lifecycle of ``_renewal_loop`` in app.py: it returns immediately
-    when the pipeline is not configured, then runs forever in a ``while True``,
-    catching and logging per-record exceptions so a single bad record never
-    kills the loop.
+    If another scheduler owns the database, poll until it releases ownership.
+    Cancel and join in-flight work before releasing ownership on shutdown.
 
     The default ``send`` and ``send_embeds`` are the real modules; tests inject
     fakes through the keyword arguments. The default ``sleep`` is
@@ -187,32 +184,111 @@ async def transcript_loop(
     if compress_audio is None:
         compress_audio = audio_compress
     settings.audio_dir.mkdir(parents=True, exist_ok=True)
-    await _run_loop(
-        store,
-        client,
-        settings,
-        sleep=sleep,
-        download_audio=download_audio,
-        compress_audio=compress_audio,
-        transcribe=transcribe,
-        analyze=analyze,
-        send=send,
-        send_embeds=send_embeds,
-        registry=registry,
-        channel_prompts=channel_prompts,
-        wakeup=wakeup,
-    )
+    while True:
+        try:
+            if await _start_processing(store):
+                break
+        except Exception:
+            logger.exception("could not acquire transcript scheduler ownership")
+        await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
+    try:
+        await _run_loop(
+            store,
+            client,
+            settings,
+            sleep=sleep,
+            download_audio=download_audio,
+            compress_audio=compress_audio,
+            transcribe=transcribe,
+            analyze=analyze,
+            send=send,
+            send_embeds=send_embeds,
+            registry=registry,
+            channel_prompts=channel_prompts,
+            wakeup=wakeup,
+        )
+    finally:
+        await store.run(QueueStore.stop_processing)
 
 
-def _select_pending(
-    store: QueueStore, topic_ids: tuple[str, ...]
-) -> tuple[float, float | None, QueueRecord | None]:
-    """Read the circuit and choose eligible work in one serialized operation."""
+async def _start_processing(store: AsyncQueueStore) -> bool:
+    """Release a successful acquisition even if its caller was cancelled."""
+    acquiring = asyncio.create_task(store.run(QueueStore.start_processing))
+    try:
+        return await asyncio.shield(acquiring)
+    except asyncio.CancelledError:
+        try:
+            if await acquiring:
+                await store.run(QueueStore.stop_processing)
+        except Exception:
+            logger.exception("could not finish cancelled scheduler acquisition")
+        raise
+
+
+class _DownloadLane:
+    """Reserve one download at a time and enforce monotonic inter-probe pacing."""
+
+    def __init__(self, changed: asyncio.Event) -> None:
+        """Signal the scheduler when a reservation is released."""
+        self.changed = changed
+        self.video_id: str | None = None
+        self.ready_at = 0.0
+
+    def ready(self) -> bool:
+        """Return whether an uncached job may be admitted now."""
+        return self.video_id is None and time.monotonic() >= self.ready_at
+
+    def reserve(self, video_id: str) -> None:
+        """Reserve the available lane before starting an uncached job."""
+        assert self.ready()
+        self.video_id = video_id
+
+    def release(self, video_id: str) -> None:
+        """Release only this job's reservation, if it still has one."""
+        if self.video_id == video_id:
+            self.video_id = None
+            self.changed.set()
+
+    def finish_probe(self, video_id: str) -> None:
+        """Release the lane after a probe, setting the deadline for the next one."""
+        self.ready_at = time.monotonic() + DEFAULT_RECORD_PACING
+        self.release(video_id)
+
+
+class _PipelineLimits:
+    """Share stage capacity and serialize delivery to each Discord webhook."""
+
+    def __init__(self, changed: asyncio.Event) -> None:
+        """Create limits shared by all jobs in this scheduler."""
+        self.download = _DownloadLane(changed)
+        self.compress = asyncio.Semaphore(_MAX_COMPRESSIONS)
+        self.transcribe = asyncio.Semaphore(_MAX_TRANSCRIPTIONS)
+        self.analyze = asyncio.Semaphore(_MAX_ANALYSES)
+        self._deliver = asyncio.Semaphore(_MAX_DELIVERIES)
+        self._webhooks: dict[str | None, asyncio.Lock] = {}
+
+    @asynccontextmanager
+    async def delivery(self, url: str | None) -> AsyncGenerator[None]:
+        """Hold the destination's slot through all chunks and any 429 retry."""
+        if url not in self._webhooks:
+            self._webhooks[url] = asyncio.Lock()
+        async with self._webhooks[url], self._deliver:
+            yield
+
+
+def _claim_pending(
+    store: QueueStore, topic_ids: tuple[str, ...], *, download_ready: bool
+) -> tuple[QueueRecord | None, float | None, float | None]:
+    """Check the cooldown and claim a job or find its deadline on the DB thread."""
     now = time.time()
-    cooldown_until = store.read_circuit().blocked_until
-    cooling_down = now < cooldown_until
-    record = store.next_pending(topic_ids=topic_ids, cached_only=cooling_down)
-    return now, cooldown_until if cooling_down else None, record
+    blocked_until = store.read_circuit().blocked_until
+    cooldown = blocked_until if blocked_until > now else None
+    cached_only = cooldown is not None or not download_ready
+    record = store.claim_due(now, topic_ids=topic_ids, cached_only=cached_only)
+    deadline = None if record is not None else store.next_processing_deadline(
+        topic_ids=topic_ids, cached_only=cached_only
+    )
+    return record, cooldown, deadline
 
 
 async def _run_loop(
@@ -231,37 +307,22 @@ async def _run_loop(
     channel_prompts: Mapping[str, ChannelBriefing] | None = None,
     wakeup: asyncio.Event | None = None,
 ) -> None:
-    """Run the serial drain loop.
-
-    Process one due record per iteration, log per-record failures, and always
-    pace between records. Alert delivery runs separately. If no record is due,
-    wait for a signal, the next record or cooldown deadline, or the fallback
-    poll, whichever comes first.
-    """
+    """Admit only work with capacity, and join all jobs before releasing ownership."""
     drainable = (
         tuple(key for key, topic in registry.topics.items() if topic.webhook_url)
         if registry is not None
         else ("default",)
     )
+    changed = wakeup if wakeup is not None else asyncio.Event()
+    limits = _PipelineLimits(changed)
+    in_flight: set[str] = set()
+    pending_releases: set[str] = set()
+    retry_lookup_at = 0.0
 
-    while True:
-        if wakeup is not None:
-            # Clear before submitting the lookup so signals arriving from
-            # that point through the idle wait are not lost.
-            wakeup.clear()
+    async def process_claim(record: QueueRecord) -> None:
+        """Process one claimed video and publish the newly available capacity."""
+        nonlocal retry_lookup_at
         try:
-            now, next_check_at, record = await store.run(_select_pending, drainable)
-        except Exception:
-            logger.exception("queue lookup raised")
-            await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
-            continue
-
-        if record is not None and record.next_attempt_at > now:
-            if next_check_at is None or record.next_attempt_at < next_check_at:
-                next_check_at = record.next_attempt_at
-            record = None
-
-        if record is not None:
             try:
                 topic = registry.topics[record.topic_id] if registry is not None else None
                 record_settings = settings
@@ -314,6 +375,7 @@ async def _run_loop(
                     send=send,
                     send_embeds=send_embeds,
                     layout=layout,
+                    limits=limits,
                 )
             except Exception as exc:
                 logger.warning(
@@ -322,21 +384,82 @@ async def _run_loop(
                     record.topic_id,
                     type(exc).__name__,
                 )
-        if record is not None:
-            await sleep(DEFAULT_RECORD_PACING)
-            continue
-
-        delay = DEFAULT_EMPTY_QUEUE_SLEEP
-        if next_check_at is not None:
-            delay = min(delay, max(0.0, next_check_at - time.time()))
-        if wakeup is None:
-            await sleep(delay)
-        else:
+                delay = backoff_delay(
+                    record.attempts + 1,
+                    base=settings.poll_base_seconds,
+                    cap=settings.poll_cap_seconds,
+                    jitter=0.0,
+                )
+                await store.run(
+                    QueueStore.reschedule, record.video_id, next_attempt_at=time.time() + delay
+                )
+        except Exception as exc:
+            # Stop claiming while writes are failing. Do not expose exception
+            # chains, which can contain a Discord webhook URL.
+            logger.warning("could not reschedule %s: %s", record.video_id, type(exc).__name__)
+            retry_lookup_at = time.monotonic() + DEFAULT_EMPTY_QUEUE_SLEEP
+        finally:
+            limits.download.release(record.video_id)
             try:
-                async with asyncio.timeout(delay):
-                    await wakeup.wait()
-            except TimeoutError:
-                pass
+                await store.run(QueueStore.release_claim, record.video_id)
+            except Exception as exc:
+                logger.warning(
+                    "could not release claim on %s: %s", record.video_id, type(exc).__name__
+                )
+                pending_releases.add(record.video_id)
+                retry_lookup_at = time.monotonic() + DEFAULT_EMPTY_QUEUE_SLEEP
+            in_flight.remove(record.video_id)
+            changed.set()
+
+    async with asyncio.TaskGroup() as jobs:
+        while True:
+            # Keep signals that arrive during queue lookups or before we wait.
+            changed.clear()
+            lookup_backoff = retry_lookup_at - time.monotonic()
+            if lookup_backoff > 0:
+                await sleep(lookup_backoff)
+                continue
+            if len(in_flight) >= _MAX_IN_FLIGHT:
+                await changed.wait()
+                continue
+            try:
+                # Retry failed releases before claiming more jobs so transient
+                # storage errors cannot leave a video parked until restart.
+                for video_id in tuple(pending_releases):
+                    await store.run(QueueStore.release_claim, video_id)
+                    pending_releases.remove(video_id)
+                download_ready = limits.download.ready()
+                record, cooldown_until, next_attempt = await store.run(
+                    _claim_pending, drainable, download_ready=download_ready
+                )
+                if record is not None:
+                    if record.transcript_path is None and record.audio_path is None:
+                        limits.download.reserve(record.video_id)
+                    in_flight.add(record.video_id)
+                    jobs.create_task(process_claim(record))
+                    continue
+            except Exception:
+                logger.exception("queue lookup raised")
+                await sleep(DEFAULT_EMPTY_QUEUE_SLEEP)
+                continue
+
+            delay = DEFAULT_EMPTY_QUEUE_SLEEP
+            if next_attempt is not None:
+                delay = min(delay, max(0.0, next_attempt - time.time()))
+            if cooldown_until is not None:
+                delay = min(delay, max(0.0, cooldown_until - time.time()))
+            elif not download_ready and limits.download.video_id is None:
+                delay = min(delay, max(0.0, limits.download.ready_at - time.monotonic()))
+            if changed.is_set():
+                continue
+            if wakeup is None and not in_flight:
+                await sleep(delay)
+            else:
+                try:
+                    async with asyncio.timeout(delay):
+                        await changed.wait()
+                except TimeoutError:
+                    pass
 
 
 def first_lines(text: str, n: int) -> list[str]:
@@ -394,8 +517,9 @@ async def _process_record_audio(
     send_embeds: SendEmbedsFn,
     layout: Layout | None = None,
     now: float | None = None,
+    limits: _PipelineLimits | None = None,
 ) -> None:
-    """Process one record through the audio pipeline.
+    """Process one claimed record through the audio pipeline.
 
     Stage sequence:
       1. Enforce the retry window (48 hours by default).
@@ -406,10 +530,9 @@ async def _process_record_audio(
          - UNAVAILABLE give-up
          - NOT_READY backoff
          - READY: compress_audio (to_thread); on CompressError, reschedule
-         - On compress success, delete raw, persist audio_path.
+         - On compress success, persist audio_path, then delete raw audio.
       5. transcribe (await); on 4xx APIStatusError → GIVE_UP_AUDIO.
-      6. Write .txt transcript; delete compressed audio; reschedule
-         transcript_path= (so a worker crash resumes at the LLM stage).
+      6. Write and checkpoint the .txt transcript, then delete compressed audio.
       7. analyze (LLM); a transient failure reschedules without posting until
          DEFAULT_MAX_LLM_ATTEMPTS, and a permanent or final failure posts an
          error notice with no transcript text.
@@ -486,31 +609,35 @@ async def _process_record_audio(
                     record.video_id,
                     cached,
                 )
-                try:
-                    await store.run(QueueStore.clear_audio_path, record.video_id)
-                except Exception:
-                    logger.exception(
-                        "failed to clear stale audio_path for %s",
-                        record.video_id,
-                    )
+                await store.run(QueueStore.clear_audio_path, record.video_id)
+                if limits is not None:
+                    # Re-enter admission as an uncached job. It must not use
+                    # YouTube while another download is reserved or cooling down.
+                    return
         if compressed is None:
-            raw = await _download_stage(
-                record, settings, store, download_audio=download_audio, now=now
-            )
+            try:
+                raw = await _download_stage(
+                    record, settings, store, download_audio=download_audio, now=now
+                )
+            finally:
+                if limits is not None:
+                    limits.download.finish_probe(record.video_id)
             if raw is None:
                 return
-            compressed = await _compress_stage(
-                raw, record, settings, store, compress_audio=compress_audio, now=now
+            async with limits.compress if limits is not None else nullcontext():
+                compressed = await _compress_stage(
+                    raw, record, settings, store, compress_audio=compress_audio, now=now
+                )
+                if compressed is None:
+                    return
+                await store.run(
+                    QueueStore.reschedule, record.video_id, audio_path=str(compressed)
+                )
+                _remove_audio(raw)
+        async with limits.transcribe if limits is not None else nullcontext():
+            transcribed = await _transcribe_stage(
+                compressed, record, settings, store, transcribe=transcribe, now=now
             )
-            if compressed is None:
-                return
-            # Persist before transcribing so a crash resumes at transcribe.
-            await store.run(
-                QueueStore.reschedule, record.video_id, audio_path=str(compressed)
-            )
-        transcribed = await _transcribe_stage(
-            compressed, record, settings, store, transcribe=transcribe, now=now
-        )
         if transcribed is None:
             return
         text = transcribed
@@ -526,6 +653,7 @@ async def _process_record_audio(
         send_embeds=send_embeds,
         layout=layout,
         now=now,
+        limits=limits,
     )
 
 
@@ -676,8 +804,8 @@ async def _compress_stage(
     """Compress the raw download into the small Opus file the API wants.
 
     Returns the compressed path, or None when ffmpeg failed and the record was
-    rescheduled. On success the raw file is deleted (best effort) so only the
-    compressed artifact stays on disk.
+    rescheduled. The caller checkpoints the compressed path before removing the
+    raw file.
     """
     # The raw download lands at audio_dir/{video_id}.{yt-dlp ext} (see
     # build_ydl_opts outtmpl). If that extension happens to equal
@@ -688,13 +816,27 @@ async def _compress_stage(
     dst = settings.audio_dir / f"{record.video_id}.compressed.{settings.audio_format}"
     dst.parent.mkdir(parents=True, exist_ok=True)
     try:
-        await asyncio.to_thread(
-            compress_audio,
-            raw,
-            dst,
-            bitrate=settings.audio_bitrate,
-            timeout_s=settings.ffmpeg_timeout_seconds,
-        )
+        # An interrupted ffmpeg process must never write to the path a later
+        # job will publish. Use a unique staging file on the same filesystem.
+        with TemporaryDirectory(dir=dst.parent) as directory:
+            staged = Path(directory) / dst.name
+            compression = asyncio.create_task(
+                asyncio.to_thread(
+                    compress_audio,
+                    raw,
+                    staged,
+                    bitrate=settings.audio_bitrate,
+                    timeout_s=settings.ffmpeg_timeout_seconds,
+                )
+            )
+            try:
+                await asyncio.shield(compression)
+            except asyncio.CancelledError:
+                # Cancelling the await does not stop ffmpeg. Keep the claim
+                # until the thread returns, bounded by the ffmpeg timeout.
+                await asyncio.gather(compression, return_exceptions=True)
+                raise
+            staged.replace(dst)
     except CompressError:
         logger.exception("compress failed for %s", record.video_id)
         delay = backoff_delay(
@@ -705,13 +847,15 @@ async def _compress_stage(
         )
         await store.run(QueueStore.reschedule, record.video_id, next_attempt_at=now + delay)
         return None
-    # Best effort: a failed unlink must not fail the record; the compressed
-    # file is the artifact that matters from here on.
-    try:
-        raw.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("could not delete raw audio %s", raw)
     return dst
+
+
+def _remove_audio(path: Path) -> None:
+    """Remove a superseded audio file without changing the job outcome."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("could not delete audio %s", path)
 
 
 async def _transcribe_stage(
@@ -727,9 +871,8 @@ async def _transcribe_stage(
 
     Returns the transcript text, or None when the record was resolved or
     rescheduled. Permanent local errors and 4xx (except 429) mark GIVE_UP_AUDIO;
-    a 429, connection error, or timeout reschedules with backoff. On success the .txt
-    is written, the compressed audio is deleted, and the record is rescheduled
-    with ``transcript_path`` set so a crash resumes at the LLM stage.
+    a 429, connection error, or timeout reschedules with backoff. On success the
+    transcript is written and checkpointed before compressed audio is removed.
     """
     try:
         text = await transcribe(
@@ -828,17 +971,13 @@ async def _transcribe_stage(
     txt_path = settings.transcript_dir / f"{record.video_id}.txt"
     txt_path.parent.mkdir(parents=True, exist_ok=True)
     txt_path.write_text(text, encoding="utf-8")
-    # Best effort: the .txt is now the artifact the LLM stage reads.
-    try:
-        compressed.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("could not delete compressed audio %s", compressed)
     await store.run(
         QueueStore.reschedule,
         record.video_id,
         next_attempt_at=now + DEFAULT_RECORD_PACING,
         transcript_path=str(txt_path),
     )
+    _remove_audio(compressed)
     return text
 
 
@@ -869,6 +1008,7 @@ async def _llm_and_send_stage(
     send_embeds: SendEmbedsFn,
     now: float,
     layout: Layout | None = None,
+    limits: _PipelineLimits | None = None,
 ) -> None:
     """Run the LLM takeaway path over plain text and deliver the result.
 
@@ -881,6 +1021,12 @@ async def _llm_and_send_stage(
     reschedules without bumping attempts.
     """
 
+    def delivery_slot() -> AbstractAsyncContextManager[None]:
+        """Reserve webhook capacity for one whole send, including its retry."""
+        if limits is None:
+            return nullcontext()
+        return limits.delivery(settings.discord_webhook_url)
+
     async def _send_plain(detail: str | None) -> None:
         """Send the plain text digest and mark the record DONE."""
         lines = first_lines(text, settings.transcript_lines)
@@ -891,7 +1037,8 @@ async def _llm_and_send_stage(
             len(lines),
         )
         _t0 = time.monotonic()
-        await send(client, settings.discord_webhook_url, message)
+        async with delivery_slot():
+            await send(client, settings.discord_webhook_url, message)
         logger.info(
             "called discord: video=%s kind=plain duration_s=%.2f",
             record.video_id,
@@ -908,7 +1055,8 @@ async def _llm_and_send_stage(
             alert = ("analysis", "Summary generation failed.")
         else:
             message = format_message(record.title, record.channel_name, record.url, [line])
-            await send(client, settings.discord_webhook_url, message)
+            async with delivery_slot():
+                await send(client, settings.discord_webhook_url, message)
         await store.run(
             QueueStore.mark_terminal,
             record.video_id, TerminalState.DONE, detail="llm_error", failure_alert=alert,
@@ -940,18 +1088,24 @@ async def _llm_and_send_stage(
                 record.video_id,
                 len(text),
             )
-            # 🧭 Persist the call count before the call, so a crash mid-call still counts.
-            await store.run(QueueStore.mark_llm_attempt, record.video_id)
             attempt = record.llm_attempts + 1
-            _llm_t0 = time.monotonic()
-            try:
-                response = await analyze(text, record.video_id, record.title)
-            except (TimeoutError, OpenCodeUnavailableError, InvalidOpenCodeReply) as exc:
+            response: BaseModel | None = None
+            failure: Exception | None = None
+            async with limits.analyze if limits is not None else nullcontext():
+                # Queued jobs do not count toward the attempt limit until
+                # they have provider capacity and are about to call it.
+                await store.run(QueueStore.mark_llm_attempt, record.video_id)
+                _llm_t0 = time.monotonic()
+                try:
+                    response = await analyze(text, record.video_id, record.title)
+                except Exception as exc:
+                    failure = exc
+            if isinstance(failure, (TimeoutError, OpenCodeUnavailableError, InvalidOpenCodeReply)):
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
                         "LLM call failed for %s with %s; attempt %d of %d, retrying",
                         record.video_id,
-                        type(exc).__name__,
+                        type(failure).__name__,
                         attempt,
                         DEFAULT_MAX_LLM_ATTEMPTS,
                     )
@@ -971,19 +1125,20 @@ async def _llm_and_send_stage(
                 logger.warning(
                     "LLM call failed for %s with %s on the last attempt; posting notice",
                     record.video_id,
-                    type(exc).__name__,
+                    type(failure).__name__,
                 )
-                await _send_llm_error(_llm_error_line(exc))
+                await _send_llm_error(_llm_error_line(failure))
                 return
-            except Exception as exc:
+            if failure is not None:
                 # 🧭 Any other failure is final, so the user hears about it at once.
                 logger.warning(
                     "LLM analysis failed for %s with %s; posting an error notice",
                     record.video_id,
-                    type(exc).__name__,
+                    type(failure).__name__,
                 )
-                await _send_llm_error(_llm_error_line(exc))
+                await _send_llm_error(_llm_error_line(failure))
                 return
+            assert response is not None
             logger.info(
                 "LLM returned: video=%s duration_s=%.2f",
                 record.video_id,
@@ -1003,7 +1158,8 @@ async def _llm_and_send_stage(
                 len(embeds),
             )
             _discord_t0 = time.monotonic()
-            await send_embeds(client, settings.discord_webhook_url, embeds)
+            async with delivery_slot():
+                await send_embeds(client, settings.discord_webhook_url, embeds)
             logger.info(
                 "called discord: video=%s kind=embeds duration_s=%.2f",
                 record.video_id,

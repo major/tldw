@@ -2,10 +2,10 @@
 # - The tldw-data PVC is REQUIRED. An emptyDir loses the SQLite queue on a
 #   reschedule, and because the hub does not redeliver after a 200 response,
 #   those videos would be silently dropped.
-# - replicas MUST stay at 1. The worker drains the queue serially and that
-#   serial design is the rate-limit defense for YouTube: a second pod would
-#   double-probe the same videos. SQLite over a network filesystem is also
-#   unsafe. Scale CPU and memory, not replicas.
+# - replicas MUST stay at 1. Downstream work overlaps inside one pod; YouTube
+#   probes share one lane and cooldown. The local scheduler lock does not
+#   coordinate separate databases or make SQLite safe over a network filesystem.
+#   Scale CPU and memory, not replicas.
 # - Supply TLDW_DISCORD_WEBHOOK_URL from a Secret in production rather than a
 #   plain value here, so the webhook URL is not exposed in the pod spec.
 apiVersion: apps/v1
@@ -16,9 +16,8 @@ metadata:
     app: tldw
 spec:
   replicas: 1
-  # Recreate is required so a rolling update does not briefly run two
-  # workers against the same SQLite queue. The serial worker is the
-  # rate-limit defense for YouTube (replicas: 1 is also enforced above).
+  # Keep Recreate so updates do not briefly run two versions against the same
+  # SQLite queue, especially when upgrading from a version without claims.
   strategy:
     type: Recreate
   selector:
@@ -51,12 +50,13 @@ spec:
               value: "{{ .git_sha }}"
             - name: TLDW_BUILD_TIME
               value: "{{ .build_time }}"
-            # Persistent storage paths. Both live under the mounted /data
-            # volume backed by the tldw-data PVC.
+            # Keep the queue and both checkpoints on the tldw-data PVC.
             - name: TLDW_QUEUE_FILE
               value: /data/queue.sqlite3
             - name: TLDW_TRANSCRIPT_DIR
               value: /data/transcripts
+            - name: TLDW_AUDIO_DIR
+              value: /data/audio
             # Set from a Secret in production. Left empty here so a cluster
             # without the Secret still starts. With no webhook the transcript
             # worker does not run at all, so nothing is downloaded or sent; the

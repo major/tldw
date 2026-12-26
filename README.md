@@ -96,7 +96,13 @@ A separate background task checks the alert queue at startup and every five seco
 
 ### Persistent storage
 
-`TLDW_QUEUE_FILE` (and its parent directory) and `TLDW_TRANSCRIPT_DIR` must live on persistent storage: a named volume in compose, a PersistentVolumeClaim in Kubernetes. An `emptyDir` or a container-local path loses the queue when the pod is rescheduled. Because the PubSubHubbub hub does not redeliver a notification after a 200 response, a lost queue means those videos are silently dropped.
+Keep `TLDW_QUEUE_FILE` (and its parent directory), `TLDW_TRANSCRIPT_DIR`, and `TLDW_AUDIO_DIR` on persistent storage: a named volume in Compose or a PersistentVolumeClaim in Kubernetes. The container defaults place all three under `/data`. An `emptyDir` or a container-local path loses the queue or checkpoints when the pod is rescheduled. Because the PubSubHubbub hub does not redeliver a notification after a 200 response, a lost queue means those videos are silently dropped.
+
+### Worker concurrency and recovery
+
+The worker claims at most four videos at once; the rest stay in SQLite. YouTube downloads and recovery probes stay serial, with at least five seconds between the end of one probe and the start of the next. ffmpeg compression handles one video at a time. Transcription, OpenCode, and Discord each handle at most two videos at a time, with one delivery at a time per webhook, including any Discord 429 retry. A later video can be delivered before an earlier one.
+
+A lock file beside the queue prevents two local schedulers from processing the same database. Don't remove it while the service is running. After a restart, the worker reclaims interrupted jobs and uses their last committed checkpoint: the compressed audio or the transcript. If Discord accepted a digest just before an interruption, a retry can post it again.
 
 ### Download deadlines and shutdown
 
@@ -312,9 +318,9 @@ local `.env` file and compose will load it for you. :lock:
 
 ## Deployment
 
-Persistent storage is mandatory. `TLDW_QUEUE_FILE` (and its parent directory) and `TLDW_TRANSCRIPT_DIR` must live on storage that survives a reschedule: a named volume in compose, a PersistentVolumeClaim in Kubernetes. An `emptyDir` or a container-local path loses the queue, and because the PubSubHubbub hub does not redeliver after a 200 response, that means those videos are silently dropped.
+Persistent storage is mandatory. Mount `/data` on storage that survives a reschedule so the queue, compressed audio, and transcripts are available to the replacement pod.
 
-Keep the replica count at exactly one. The worker drains the queue serially, and that serial design is the rate-limit defense for YouTube: a second pod would double-download the same videos. SQLite over a network filesystem is also unsafe. Scale CPU and memory, not replicas.
+Keep the replica count at exactly one. Work can overlap within a pod, but YouTube probes must share one queue and cooldown. The scheduler lock protects a local SQLite file; it does not coordinate different databases or make SQLite over a network filesystem safe. Scale CPU and memory, not replicas.
 
 Supply `TLDW_DISCORD_WEBHOOK_URL` from a Secret in production, not a plain environment variable, so the webhook URL is not exposed in the pod spec or container logs.
 

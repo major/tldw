@@ -472,7 +472,7 @@ async def test_process_record_audio_re_downloads_when_cached_audio_path_missing(
     assert compress.call_count == 1
     assert transcribe.call_count == 1
     fresh = settings.audio_dir / f"{_VIDEO_ID}.compressed.{settings.audio_format}"
-    assert compress.last_dst == fresh
+    assert compress.last_dst is not None and compress.last_dst.name == fresh.name
     assert read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)["audio_path"] == str(fresh)
     assert read_queue_row(tmp_path / "queue.sqlite3", _VIDEO_ID)["terminal_state"] == "DONE"
 
@@ -529,7 +529,7 @@ async def test_process_record_audio_skips_download_and_compress_when_transcript_
 async def test_shared_429_drains_only_cached_work_across_topics(
     async_queue_store: AsyncQueueStore, queue_store: QueueStore, tmp_path: Path
 ) -> None:
-    """A rate limit on one topic blocks fresh downloads on every topic."""
+    """Run cached jobs without starting extra YouTube probes during a shared pause."""
     settings = make_settings(
         tmp_path, openai_api_key="sk-test", audio_dir=tmp_path,
         youtube_rate_limit_cooldown_seconds=123,
@@ -1180,7 +1180,7 @@ async def test_process_record_audio_uses_audio_settings_for_dest_dir_and_format(
     download = FakeDownload(
         [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
     )
-    compress = FakeCompress()
+    compress = FakeCompress(creates=True)
 
     # Act
     await _run_audio(
@@ -1197,7 +1197,10 @@ async def test_process_record_audio_uses_audio_settings_for_dest_dir_and_format(
 
     # Assert
     assert download.last_dest_dir == custom_dir
-    assert compress.last_dst == custom_dir / f"{_VIDEO_ID}.compressed.mp3"
+    assert compress.last_dst is not None
+    assert compress.last_dst.parent.parent == custom_dir
+    assert compress.last_dst.name == f"{_VIDEO_ID}.compressed.mp3"
+    assert not compress.last_dst.parent.exists()
     assert compress.last_bitrate == "24k"
 
 
@@ -1288,7 +1291,10 @@ async def test_transcript_loop_uses_real_compression(
     assert len(calls) == 1
     argv, kwargs = calls[0]
     assert Path(argv[argv.index("-i") + 1]) == raw
-    assert Path(argv[-1]) == compressed
+    staged = Path(argv[-1])
+    assert staged.parent.parent == compressed.parent
+    assert staged.name == compressed.name
+    assert not staged.parent.exists()
     assert argv[argv.index("-b:a") + 1] == "24k"
     assert kwargs["timeout"] == 123
     assert download.call_count == 1
@@ -1299,7 +1305,8 @@ async def test_transcript_loop_uses_real_compression(
     assert transcript.is_file()
     assert transcript.read_text() == "hello world"
     assert not compressed.exists()
-    assert delays == [DEFAULT_RECORD_PACING]
+    assert len(delays) == 1
+    assert 0 < delays[0] <= DEFAULT_RECORD_PACING
 
 
 async def test_transcript_loop_transcribes_without_opencode(

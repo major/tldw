@@ -1,4 +1,4 @@
-"""Load and resolve topic configuration without side effects beyond file reads."""
+"""Load topics and resolve active sources separately from saved destinations."""
 
 from __future__ import annotations
 
@@ -116,6 +116,24 @@ class TopicRegistry:
     def channel_ids(self) -> tuple[str, ...]:
         """Return active source IDs in document order."""
         return tuple(self.by_channel)
+
+
+def resolve_saved_routes(
+    registry: TopicRegistry | None, legacy_webhook_url: str | None
+) -> dict[str, str]:
+    """Map saved topic IDs to configured webhook URLs for delivery, not logging.
+
+    A disabled topic can still drain saved work if it has a destination.
+    Without a registry, only ``default`` can use the legacy webhook. With a
+    registry, a missing destination has no fallback, even for ``default``.
+    """
+    if registry is None:
+        return {"default": legacy_webhook_url} if legacy_webhook_url else {}
+    return {
+        topic_id: topic.webhook_url
+        for topic_id, topic in registry.topics.items()
+        if topic.webhook_url
+    }
 
 
 def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> TopicRegistry:

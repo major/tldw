@@ -14,7 +14,7 @@ from tldw import discord
 from tldw.async_queue import AsyncQueueStore
 from tldw.config import Settings
 from tldw.queue import CircuitAlert, FailureAlert, QueueRecord, QueueStore
-from tldw.topics import TopicRegistry
+from tldw.topics import TopicRegistry, resolve_saved_routes
 
 # Logger for alert persistence and delivery failures.
 logger = logging.getLogger(__name__)
@@ -115,21 +115,14 @@ async def flush_failure_alert(
     registry: TopicRegistry | None = None,
     cooldowns: dict[str, float] | None = None,
 ) -> bool | None:
-    """Return True after sending, False on error, or None if no alert is due."""
+    """Send a due alert on a saved route that is not cooling down.
+
+    Return True after sending, False on error, or None if no alert can be sent.
+    """
     if not settings.discord_alert_user_id:
         return None
     current = time.monotonic()
-    routes = (
-        {
-            key: topic.webhook_url
-            for key, topic in registry.topics.items()
-            if topic.webhook_url
-        }
-        if registry is not None
-        else {"default": settings.discord_webhook_url}
-        if settings.discord_webhook_url
-        else {}
-    )
+    routes = resolve_saved_routes(registry, settings.discord_webhook_url)
     eligible = [
         key for key in routes if cooldowns is None or cooldowns.get(key, 0) <= current
     ]

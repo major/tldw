@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from helpers import make_settings, make_takeaways, make_video_entry
+from helpers import make_capturing_transport, make_settings, make_takeaways, make_video_entry
 from tldw import alerts, worker
 from tldw.app import create_app
 from tldw.async_queue import AsyncQueueStore
@@ -255,8 +255,18 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     queue_store: QueueStore,
     async_queue_store: AsyncQueueStore,
 ) -> None:
-    """One serial worker uses each saved route and its own analyzer."""
+    """A disabled route still uses its prompt and webhook, unless the URL is missing."""
     # Arrange
+    doc = json.loads(topic_file.read_text())
+    second = doc["topics"]["second"]
+    second["enabled"] = False
+    doc["topics"]["missing"] = {
+        **second,
+        "channels": [],
+        "discord": {"webhook_env": "WEBHOOK_MISSING"},
+    }
+    topic_file.write_text(json.dumps(doc))
+    monkeypatch.delenv("WEBHOOK_MISSING", raising=False)
     registry = load_topics(topic_file)
     settings = make_settings(
         tmp_path, topics_file=topic_file, discord_webhook_url=None, openai_api_key="key",
@@ -264,10 +274,9 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     )
     transcript = tmp_path / "cached.txt"
     transcript.write_text("transcript")
-    for video, topic in [("one", "default"), ("two", "second")]:
+    for video, topic in [("one", "default"), ("two", "second"), ("orphan", "missing")]:
         queue_store.enqueue(make_video_entry(video), topic_id=topic)
         queue_store.reschedule(video, transcript_path=str(transcript))
-    queue_store.enqueue(make_video_entry("orphan"), topic_id="missing")
     seen = []
 
     class Analyzer:
@@ -539,7 +548,7 @@ async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
     settings = make_settings(
         tmp_path,
         discord_webhook_url=None,
-        openai_api_key="key",
+        openai_api_key=None,
         discord_alert_user_id="1" * 18,
     )
     for video, route in [("bad", "default"), ("good", "second")]:
@@ -580,22 +589,43 @@ async def test_disabled_topic_drains_and_bad_alert_does_not_starve_other(
     assert queue_store.next_failure_alert() is None
 
 
-async def test_disabled_only_snapshot_drops_every_callback(
-    tmp_path: Path, topic_file: Path
+@pytest.mark.parametrize("has_saved_route", [False, True])
+async def test_disabled_only_snapshot_routes_backlog_but_drops_callbacks(
+    tmp_path: Path,
+    topic_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    queue_store: QueueStore,
+    has_saved_route: bool,
 ) -> None:
-    """An empty active index drops both disabled and unknown sources."""
+    """With no active sources, only saved destinations permit drain tasks."""
     # Arrange
     doc = json.loads(topic_file.read_text())
     for topic in doc["topics"].values():
         topic["enabled"] = False
     topic_file.write_text(json.dumps(doc))
-    app = create_app(
-        make_settings(tmp_path, topics_file=topic_file),
-        transport=httpx2.MockTransport(lambda _: httpx2.Response(204)),
+    monkeypatch.delenv("WEBHOOK_TWO")
+    if not has_saved_route:
+        monkeypatch.delenv("WEBHOOK_ONE")
+    queue_store.enqueue(make_video_entry("old-default"), topic_id="default")
+    queue_store.enqueue(make_video_entry("old-second"), topic_id="second")
+    queue_store.enqueue_failure_alert("old-second", "download", "failed", False)
+    settings = make_settings(
+        tmp_path,
+        topics_file=topic_file,
+        discord_webhook_url="https://example.test/ignored-legacy",
+        discord_alert_user_id="1" * 18,
+        openai_api_key=None,
     )
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+    app = create_app(settings, transport=transport)
 
     # Act and assert
+    caplog.set_level(logging.INFO)
     async with _callback_client(app) as client:
+        assert (app.state.transcript_task is not None) is has_saved_route
+        assert (app.state.alert_task is not None) is has_saved_route
         response = await client.post(
             "/pubsub/callback", content=atom("disabled", "UCabcdefghijklmnopqrstuv")
         )
@@ -604,7 +634,17 @@ async def test_disabled_only_snapshot_drops_every_callback(
             "/pubsub/callback", content=atom("unknown", "UCxxxxxxxxxxxxxxxxxxxxxx")
         )
         assert response.status_code == 200
-        assert (await app.state.queue.run(QueueStore.counts))["pending"] == 0
+        assert (await app.state.queue.run(QueueStore.counts))["pending"] == 2
+
+    warnings = {
+        message for message in caplog.messages if message.startswith("unroutable backlog ")
+    }
+    expected = {"unroutable backlog topic=second pending=1 alerts=1"}
+    if not has_saved_route:
+        expected.add("unroutable backlog topic=default pending=1 alerts=0")
+    assert warnings == expected
+    assert not requests
+    assert "https://example.test/" not in caplog.text
 
 
 async def test_legacy_does_not_drain_nondefault_and_repair_keeps_expiry(

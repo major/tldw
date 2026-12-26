@@ -58,7 +58,7 @@ from tldw.prompts import ChannelBriefing, default_layout, trading_prompt
 from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
-from tldw.topics import TopicRegistry
+from tldw.topics import TopicRegistry, resolve_saved_routes
 
 __all__ = ["transcript_loop"]
 
@@ -158,8 +158,9 @@ async def transcript_loop(
 ) -> None:
     """Run the bounded pipeline until cancelled, or skip if not configured.
 
-    If another scheduler owns the database, poll until it releases ownership.
-    Cancel and join in-flight work before releasing ownership on shutdown.
+    Start only with a saved route and an OpenAI key. If another scheduler
+    owns the database, poll until it releases ownership. Cancel and join
+    in-flight work before releasing ownership on shutdown.
 
     The default ``send`` and ``send_embeds`` are the real modules; tests inject
     fakes through the keyword arguments. The default ``sleep`` is
@@ -167,12 +168,9 @@ async def transcript_loop(
     each queued video. The other seams are resolved from settings at startup.
     When supplied, ``wakeup`` lets an idle worker recheck SQLite early.
     """
-    if not (
-        any(t.webhook_url for t in registry.topics.values())
-        if registry is not None
-        else settings.discord_webhook_url
-    ):
-        logger.info("transcript worker skipping: TLDW_DISCORD_WEBHOOK_URL is not set")
+    routes = resolve_saved_routes(registry, settings.discord_webhook_url)
+    if not routes:
+        logger.info("transcript worker skipping: no saved-topic webhook destination")
         return
     if not settings.openai_api_key:
         logger.error("audio backend requires TLDW_OPENAI_API_KEY; worker not starting")
@@ -203,6 +201,7 @@ async def transcript_loop(
             analyze=analyze,
             send=send,
             send_embeds=send_embeds,
+            routes=routes,
             registry=registry,
             channel_prompts=channel_prompts,
             wakeup=wakeup,
@@ -303,16 +302,13 @@ async def _run_loop(
     analyze: AnalyzeFn | None,
     send: SendFn,
     send_embeds: SendEmbedsFn,
+    routes: Mapping[str, str],
     registry: TopicRegistry | None = None,
     channel_prompts: Mapping[str, ChannelBriefing] | None = None,
     wakeup: asyncio.Event | None = None,
 ) -> None:
-    """Admit only work with capacity, and join all jobs before releasing ownership."""
-    drainable = (
-        tuple(key for key, topic in registry.topics.items() if topic.webhook_url)
-        if registry is not None
-        else ("default",)
-    )
+    """Admit routable jobs within capacity and join them before releasing ownership."""
+    drainable = tuple(routes)
     changed = wakeup if wakeup is not None else asyncio.Event()
     limits = _PipelineLimits(changed)
     in_flight: set[str] = set()
@@ -320,15 +316,16 @@ async def _run_loop(
     retry_lookup_at = 0.0
 
     async def process_claim(record: QueueRecord) -> None:
-        """Process one claimed video and publish the newly available capacity."""
+        """Process a video on its saved route and publish the freed capacity."""
         nonlocal retry_lookup_at
         try:
             try:
                 topic = registry.topics[record.topic_id] if registry is not None else None
+                webhook_url = routes[record.topic_id]
                 record_settings = settings
-                if topic is not None:
+                if webhook_url != settings.discord_webhook_url:
                     record_settings = settings.model_copy(
-                        update={"discord_webhook_url": topic.webhook_url}
+                        update={"discord_webhook_url": webhook_url}
                     )
                 channel_briefing = (
                     channel_prompts.get(record.channel_id)

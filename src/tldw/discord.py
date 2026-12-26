@@ -27,12 +27,12 @@ from typing import Any
 import httpx2
 from pydantic import BaseModel
 
-from tldw import prompts
 from tldw.outputs import (
     BulletsSection,
     Layout,
     TakeawaysSection,
     TextSection,
+    default_layout,
 )
 from tldw.takeaways import Takeaway, TakeawayBullet, Takeaways
 from tldw.youtube import format_timestamp, youtube_deep_link
@@ -340,7 +340,10 @@ def build_header_embed(
     channel_name: str,
     color: int = _DEFAULT_EMBED_COLOR,
 ) -> dict[str, Any]:
-    """Build the briefing header embed: the bottom line and the watch list.
+    """Build the legacy fixed briefing header: the bottom line and watch list.
+
+    Kept for compatibility with callers using the fixed ``Takeaways`` model.
+    Use :func:`build_takeaway_embeds` for layout-driven briefings.
 
     The title names the channel and the video, and the url makes it clickable.
     The description opens with the bottom line. When the model gave watch items,
@@ -642,13 +645,14 @@ def build_takeaway_embeds(
 ) -> list[dict[str, Any]]:
     """Build the briefing as Discord embeds from a layout and response model.
 
+    If no layout is given, use the built-in briefing layout.
     The first embed always carries the clickable video title. Populated header
     sections are combined in it, and each populated non-header section follows
     in layout order. The result fits within ten embeds, per-embed description
     limits, and ``DISCORD_MESSAGE_MAX_CHARS``. Trimmed bullets are removed whole
     before any description is cut, and a WARNING is logged when trimming occurs.
     """
-    resolved_layout = layout if layout is not None else prompts.default_layout()
+    resolved_layout = layout if layout is not None else default_layout()
     values = _copy_layout_values(takeaways, resolved_layout)
     embeds, trimmed = _render_layout_embeds(
         resolved_layout,

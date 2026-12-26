@@ -48,9 +48,9 @@ _TIMES_2: list[list[int | None]] = [[0, 15], [60, 75], [120, 135]]
 _TIMES_3: list[list[int | None]] = [[0, 15, 30], [60, 75, 90], [120, 135, 150]]
 
 
-def test_discord_import_does_not_load_analysis_modules() -> None:
-    """Importing Discord does not load transcript analysis or transcription."""
-    # Arrange: use a clean interpreter to isolate the Discord import.
+def test_standalone_discord_does_not_load_prompt_manifest_or_analysis() -> None:
+    """Render the default layout without loading channel prompts or analysis."""
+    # Arrange: use a clean interpreter to isolate standalone rendering.
     source = Path(__file__).resolve().parents[1] / "src"
     probe = dedent("""\
         import sys
@@ -60,19 +60,33 @@ def test_discord_import_does_not_load_analysis_modules() -> None:
         pytest_socket.disable_socket()
         source = Path(sys.argv[1])
         sys.path.insert(0, str(source))
-        forbidden = ("tldw.llm", "tldw.opencode", "openai")
+        forbidden = ("tldw.prompts", "tldw.llm", "tldw.opencode", "openai")
 
         import tldw.discord
+        from tldw.takeaways import Takeaways
+
         assert Path(tldw.discord.__file__).resolve() == source / "tldw" / "discord.py"
+        item = {"title": "Example", "summary": "Summary", "bullets": [{"text": "Detail"}]}
+        briefing = Takeaways.model_validate({"bottom_line": "Standalone.", "items": [item] * 3})
+        embeds = tldw.discord.build_takeaway_embeds(
+            briefing,
+            video_id="video_id",
+            video_url="https://www.youtube.com/watch?v=video_id",
+            video_title="Example video",
+            channel_name="Example channel",
+        )
+        assert len(embeds) == 4
+        assert embeds[0]["description"] == "**Bottom line:** Standalone."
         assert not any(
             name == prefix or name.startswith(prefix + ".")
             for name in sys.modules for prefix in forbidden
-        ), "Discord import loaded transcript analysis or transcription"
+        ), "Discord loaded channel prompts, analysis, or transcription"
         """)
 
     # Act
     result = subprocess.run(
         [sys.executable, "-I", "-c", probe, str(source)],
+        cwd=source.parent,
         capture_output=True,
         text=True,
         timeout=15,

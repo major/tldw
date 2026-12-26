@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -28,6 +28,7 @@ __all__ = [
     "LayoutError",
     "TakeawaysSection",
     "TextSection",
+    "default_layout",
     "load_layout",
 ]
 
@@ -328,6 +329,12 @@ def _format_validation_error(exc: ValidationError) -> str:
         else:
             details.append(f"{location}: {kind}")
     return "; ".join(details) or "document: invalid layout"
+
+
+@cache
+def default_layout() -> Layout:
+    """Load the validated built-in briefing layout once per process."""
+    return load_layout(Path("outputs/default.yaml"))
 
 
 def load_layout(path: Path) -> Layout:

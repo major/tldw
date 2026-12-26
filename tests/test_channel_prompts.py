@@ -10,10 +10,10 @@ import pytest
 from pydantic import BaseModel
 
 from helpers import make_settings, make_takeaways, make_video_entry
-from tldw import prompts, worker
+from tldw import worker
 from tldw.app import create_app
 from tldw.config import Settings
-from tldw.outputs import Layout
+from tldw.outputs import Layout, default_layout
 from tldw.prompts import PromptsConfigError, load_channel_prompts, trading_prompt
 from tldw.queue import open_store
 from tldw.validate_config import main
@@ -183,11 +183,13 @@ def test_channel_manifest_resolves_prompt_and_layout_mappings(tmp_path: Path) ->
     resolved = load_channel_prompts(manifest)
 
     def schema_properties(channel_id: str) -> set[str]:
+        """Return the property names for this channel's generated schema."""
         layout = resolved[channel_id].layout
         return set(layout.response_model.model_json_schema()["properties"])
 
     assert set(resolved) == {CHANNEL, OTHER, third}
     assert resolved[CHANNEL].prompt == guidance
+    assert resolved[CHANNEL].layout is default_layout()
     assert schema_properties(CHANNEL) == {"bottom_line", "watch", "items"}
     assert resolved[OTHER].prompt is None
     assert schema_properties(OTHER) == {"verdict"}
@@ -297,17 +299,17 @@ async def test_bad_default_output_rejected_even_with_empty_channels(
     (tmp_path / "prompts").mkdir()
     (tmp_path / "prompts/trading.md").write_text("Trading guidance.")
     (tmp_path / "outputs").mkdir()
-    (tmp_path / "outputs/default.yaml").write_text("sections: [\n")
+    (tmp_path / "outputs/default.yaml").write_text("sections: [sentinel-secret\n")
     manifest = tmp_path / "prompts.yaml"
     manifest.write_text("channels: {}\n")
     monkeypatch.setenv("TLDW_PROMPTS_FILE", str(manifest))
-    prompts.trading_prompt.cache_clear()
-    prompts.default_layout.cache_clear()
+    trading_prompt.cache_clear()
+    default_layout.cache_clear()
     try:
         settings = make_settings(tmp_path, callback_url=None)
         app = create_app(settings)
 
-        with pytest.raises(PromptsConfigError, match="outputs/default.yaml"):
+        with pytest.raises(PromptsConfigError) as startup_error:
             async with app.router.lifespan_context(app):
                 pytest.fail("Startup should reject the invalid default layout")
         with pytest.raises(SystemExit) as error:
@@ -315,7 +317,10 @@ async def test_bad_default_output_rejected_even_with_empty_channels(
 
         assert not settings.queue_file.exists()
         assert error.value.code == 1
-        assert "outputs/default.yaml" in capsys.readouterr().err
+        for message in (str(startup_error.value), capsys.readouterr().err):
+            assert "outputs/default.yaml" in message
+            assert "invalid YAML" in message
+            assert "sentinel-secret" not in message
     finally:
-        prompts.trading_prompt.cache_clear()
-        prompts.default_layout.cache_clear()
+        trading_prompt.cache_clear()
+        default_layout.cache_clear()

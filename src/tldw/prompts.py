@@ -8,7 +8,7 @@ from types import MappingProxyType
 
 import yaml
 
-from tldw.outputs import Layout, LayoutError, load_layout
+from tldw import outputs
 from tldw.yaml_support import UniqueKeyLoader, YamlMappingError
 from tldw.youtube import CHANNEL_ID_RE
 
@@ -22,7 +22,7 @@ class ChannelBriefing:
     """A resolved channel prompt and output layout."""
 
     prompt: str | None
-    layout: Layout
+    layout: outputs.Layout
 
 
 @cache
@@ -38,18 +38,6 @@ def trading_prompt() -> str:
     return text
 
 
-@cache
-def default_layout() -> Layout:
-    """Load the built-in output layout once per process."""
-    path = Path("outputs/default.yaml")
-    try:
-        return load_layout(path)
-    except LayoutError as exc:
-        raise PromptsConfigError(f"{path}: {exc}") from None
-    except (OSError, UnicodeError):
-        raise PromptsConfigError(f"{path}: cannot read layout") from None
-
-
 def _relative_path(value: object, location: str) -> str:
     """Return a nonblank relative path string or raise a config error."""
     if not isinstance(value, str) or not value.strip() or Path(value).is_absolute():
@@ -58,9 +46,12 @@ def _relative_path(value: object, location: str) -> str:
 
 
 def load_channel_prompts(path: Path) -> Mapping[str, ChannelBriefing]:
-    """Return a startup snapshot keyed by YouTube channel ID."""
+    """Validate built-ins and return a startup snapshot keyed by YouTube channel ID."""
     trading_prompt()
-    default = default_layout()
+    try:
+        default = outputs.default_layout()
+    except outputs.LayoutError as exc:
+        raise PromptsConfigError(str(exc)) from None
     try:
         document = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
     except YamlMappingError as exc:
@@ -122,8 +113,8 @@ def load_channel_prompts(path: Path) -> Mapping[str, ChannelBriefing]:
         layout = default
         if output_file is not None:
             try:
-                layout = load_layout(path.parent / output_file)
-            except LayoutError as exc:
+                layout = outputs.load_layout(path.parent / output_file)
+            except outputs.LayoutError as exc:
                 raise PromptsConfigError(f"{location}.output: {exc}") from None
             except (OSError, UnicodeError):
                 raise PromptsConfigError(

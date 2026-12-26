@@ -13,8 +13,8 @@ mono Opus file the speech-to-text backend can consume:
 The worker runs downloads in a dedicated child process and compression in
 a thread so neither blocks the event loop.
 
-The download result uses the ``ProbeState`` enum this module owns so the worker
-state machine does not need a second vocabulary for the same outcomes.
+``DownloadResult`` and ``ProbeState`` come from the shared download protocol
+and remain available here for existing callers.
 """
 
 from __future__ import annotations
@@ -23,12 +23,12 @@ import logging
 import re
 import subprocess
 from collections.abc import Callable, MutableMapping
-from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, urlparse
+
+from tldw.download_protocol import DownloadResult, ProbeState
 
 # Lazy imports (PEP 810): ``yt_dlp`` is only used inside ``download_audio`` and
 # is the heaviest transitive dep this module touches. Deferring the import
@@ -95,23 +95,6 @@ class YoutubeDLProtocol(Protocol):
     def extract_info(self, url: str, download: bool = True) -> dict[str, object]: ...
 
 
-class ProbeState(StrEnum):
-    """Outcome of one download, from the worker's point of view.
-
-    READY means the download succeeded. UNAVAILABLE is permanent, and
-    SKIPPED_LIVE is a normal terminal skip. Other outcomes are retryable.
-    """
-
-    READY = "READY"  # media file written
-    TIMEOUT = "TIMEOUT"  # total download deadline expired
-    NOT_READY = "NOT_READY"  # no media; either pending or never (worker decides)
-    UNAVAILABLE = "UNAVAILABLE"  # permanent download failure
-    RATE_LIMITED = "RATE_LIMITED"  # HTTP 429; transient
-    FORBIDDEN = "FORBIDDEN"  # HTTP 403 or bare Forbidden
-    AUTH_REQUIRED = "AUTH_REQUIRED"  # YouTube bot confirmation challenge
-    SKIPPED_LIVE = "SKIPPED_LIVE"  # excluded by content policy
-
-
 def classify_error(message: str) -> tuple[ProbeState, str]:
     """Map a yt-dlp error message to ``(ProbeState, short detail)``.
 
@@ -128,15 +111,6 @@ def classify_error(message: str) -> tuple[ProbeState, str]:
     if _RE_PO_TOKEN.search(message):
         return ProbeState.NOT_READY, "po_token"
     return ProbeState.NOT_READY, f"unknown:{message}"
-
-
-@dataclass(frozen=True, slots=True)
-class DownloadResult:
-    """The state of one audio download plus an optional path and detail."""
-
-    state: ProbeState
-    path: str | None
-    detail: str | None
 
 
 def build_audio_ydl_opts(

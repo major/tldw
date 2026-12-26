@@ -1,12 +1,45 @@
+"""Test the download supervisor's import boundary and subprocess lifecycle."""
+
 import asyncio
 import os
+import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
 from tldw import downloader
 from tldw.audio import DownloadResult, ProbeState
+
+
+def test_downloader_import_does_not_load_child_dependencies() -> None:
+    """Import the supervisor in a clean interpreter without loading the child."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = dedent("""\
+        import sys
+        import pytest_socket
+
+        pytest_socket.disable_socket()
+        sys.path.insert(0, sys.argv[1])
+
+        import tldw.downloader
+
+        forbidden = ("tldw.download_runner", "tldw.audio", "yt_dlp")
+        loaded = sorted(
+            name for name in sys.modules
+            if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+        )
+        assert not loaded, f"Supervisor loaded child dependencies: {loaded}"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 async def run(dest: Path, seconds: float = 5) -> DownloadResult:

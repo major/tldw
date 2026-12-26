@@ -578,7 +578,7 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
     reason: str,
     delay: int,
 ) -> None:
-    """Retry after the access failure, clear the 429 streak, and alert."""
+    """Retry after the access failure, clear the 429 streak, and stay silent."""
     # Arrange
     settings = make_settings(
         tmp_path,
@@ -615,17 +615,10 @@ async def test_process_record_audio_retries_access_errors_and_resets_rate_limit_
     updated = _fetch(queue_store, retry_at)
     assert updated.next_attempt_at == retry_at
     assert updated.rate_limit_streak == 0
-    alert = queue_store.next_failure_alert()
+    assert queue_store.next_failure_alert() is None
     if state is ProbeState.AUTH_REQUIRED:
-        assert alert is None
         pause = queue_store.next_circuit_alert(topic_ids=["default"])
         assert pause is not None and reason in pause.reason
-    else:
-        assert alert is not None
-        assert alert.video_id == _VIDEO_ID
-        assert alert.stage == "download"
-        assert alert.retrying is True
-        assert reason in alert.reason
 
     monkeypatch.setattr(worker, "time", time)
     await _run_audio(
@@ -703,6 +696,7 @@ async def test_process_record_audio_unavailable_marks_give_up(
     settings = make_settings(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        discord_alert_user_id="123456789012345678",
         audio_dir=tmp_path / "audio",
         openai_api_key="sk-test",
     )
@@ -727,6 +721,11 @@ async def test_process_record_audio_unavailable_marks_give_up(
 
     # Assert
     assert queue_store.counts() == {"pending": 0, "GIVE_UP_UNAVAILABLE": 1}
+    alert = queue_store.next_failure_alert()
+    assert alert is not None
+    assert alert.stage == "download"
+    assert alert.retrying is False
+    assert alert.current_terminal_state == "GIVE_UP_UNAVAILABLE"
 
 
 async def test_timeout_does_not_block_next_video_or_later_success(
@@ -758,8 +757,7 @@ async def test_timeout_does_not_block_next_video_or_later_success(
         await process(1000)
     assert download.timeout_s == 120
     assert queue_store.read_circuit().failure_count == 0
-    alert = queue_store.next_failure_alert()
-    assert alert and alert.retrying and "timed out" in alert.reason
+    assert queue_store.next_failure_alert() is None
     assert _fetch(queue_store, 1120).video_id == "second"
     await process(1120)
     assert queue_store.next_due(now=1149) is None
@@ -1107,6 +1105,7 @@ async def test_process_record_audio_48h_give_up_short_circuits_before_download(
     settings = make_settings(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
+        discord_alert_user_id="123456789012345678",
         audio_dir=tmp_path / "audio",
         openai_api_key="sk-test",
         giveup_seconds=0.0,
@@ -1133,6 +1132,11 @@ async def test_process_record_audio_48h_give_up_short_circuits_before_download(
     # Assert
     assert download.call_count == 0
     assert queue_store.counts() == {"pending": 0, "GIVE_UP_NEVER": 1}
+    alert = queue_store.next_failure_alert()
+    assert alert is not None
+    assert alert.stage == "processing"
+    assert alert.retrying is False
+    assert alert.current_terminal_state == "GIVE_UP_NEVER"
 
 
 async def test_process_record_audio_uses_audio_settings_for_dest_dir_and_format(

@@ -459,7 +459,7 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """Persistence errors during webhook handling cannot expose the webhook URL."""
+    """Retrying delivery failures stay silent even when reschedule persistence fails."""
     # Arrange
     secret = "sentinel-chained-webhook-token"
     settings = make_settings(
@@ -504,7 +504,7 @@ async def test_nested_delivery_failures_do_not_log_exception_chain(
             )
 
     # Assert
-    assert "could not persist failure alert" in caplog.text
+    assert "could not persist failure alert" not in caplog.text
     assert "processing raised" in caplog.text
     assert secret not in caplog.text
     store.close()

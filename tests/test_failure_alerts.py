@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import Concatenate
 
 import httpx2
-import openai
 import pytest
 
 from helpers import make_capturing_transport, make_settings, make_video_entry, read_queue_row
@@ -399,8 +398,14 @@ def test_alert_user_id_rejects_invalid_values(value: str) -> None:
 @pytest.mark.parametrize(
     ("status", "code", "expected", "retrying"),
     [
-        (429, "insufficient_quota", None, True),
-        (400, None, "HTTP 400", False),
+        (
+            429,
+            "insufficient_quota",
+            "OpenAI credits or quota exhausted; check billing.",
+            True,
+        ),
+        (503, None, "Transcription failed (HTTP 503).", True),
+        (400, "secret-provider-code", "Transcription failed (HTTP 400).", False),
     ],
 )
 async def test_transcription_failure_is_queued(
@@ -410,7 +415,7 @@ async def test_transcription_failure_is_queued(
     caplog: pytest.LogCaptureFixture,
     status: int,
     code: str | None,
-    expected: str | None,
+    expected: str,
     retrying: bool,
 ) -> None:
     """Only permanent transcription errors create an alert; retries log safely."""
@@ -424,19 +429,18 @@ async def test_transcription_failure_is_queued(
         settings,
         async_queue_store,
         transcribe=FakeTranscribe(
-            raises=TranscribeError("secret", status_code=status, error_code=code)
+            raises=TranscribeError(status_code=status, error_code=code)
         ),
         now=1,
     )
     alert = queue_store.next_failure_alert()
+    assert expected in caplog.text and "secret" not in caplog.text
     if retrying:
         assert alert is None
         assert queue_store.counts() == {"pending": 1}
-        assert "secret" not in caplog.text
     else:
         assert alert is not None
-        assert expected is not None and expected in alert.reason
-        assert "secret" not in alert.reason
+        assert alert.reason == expected
         assert alert.retrying is False
 
 
@@ -474,7 +478,7 @@ async def test_terminal_failure_alert_always_sees_terminal_disposition(
         record,
         settings,
         async_queue_store,
-        transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
+        transcribe=FakeTranscribe(raises=TranscribeError(status_code=400)),
         now=0,
     )
     assert queue_store.next_failure_alert() is not None
@@ -501,9 +505,8 @@ async def test_transcription_reason_is_safe_in_alert_detail_and_log(
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
     assert record is not None
-    error = TranscribeError(
-        "secret @everyone https://secret.test", status_code=400, reason=category
-    )
+    error = TranscribeError(status_code=400, reason=category)
+    error.add_note("secret @everyone https://secret.test")
     # Act
     await worker._transcribe_stage(
         tmp_path / "audio",
@@ -527,21 +530,19 @@ async def test_transcription_reason_is_safe_in_alert_detail_and_log(
 
 
 @pytest.mark.parametrize("user_id", [None, USER], ids=["disabled", "enabled"])
-async def test_fallback_api_error_never_persists_provider_text(
+async def test_permanent_api_error_without_http_status(
     tmp_path: Path,
     async_queue_store: AsyncQueueStore,
     queue_store: QueueStore,
     user_id: str | None,
 ) -> None:
-    """The SDK fallback stores a fixed reason and alerts only when enabled."""
+    """A normalized permanent API error stores safe detail and alerts if enabled."""
     # Arrange
     settings = make_settings(tmp_path, discord_alert_user_id=user_id)
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
     assert record is not None
-    error = openai.APIError(
-        "secret", request=httpx2.Request("POST", "https://example.test"), body=None
-    )
+    error = TranscribeError(reason="api_failed", permanent=True)
     # Act
     await worker._transcribe_stage(
         tmp_path / "audio",
@@ -577,9 +578,7 @@ async def test_local_preparation_failure_disposition(
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
     assert record is not None
-    error = TranscribeError(
-        "secret", reason="invalid_duration", permanent=permanent
-    )
+    error = TranscribeError(reason="invalid_duration", permanent=permanent)
 
     # Act
     await worker._transcribe_stage(
@@ -612,11 +611,9 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
     record = queue_store.next_due(now=1)
     assert record is not None
     error = TranscribeError(
-        "secret",
-        status_code=429,
+        status_code=403,
         error_code="insufficient_quota",
         reason="duration_limit",
-        permanent=True,
     )
     # Act
     await worker._transcribe_stage(
@@ -632,7 +629,9 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
     assert alert is not None
     assert alert.retrying is False
     assert alert.current_terminal_state == "GIVE_UP_AUDIO"
-    assert "check billing" in alert.reason and "duration" not in alert.reason
+    assert alert.current_detail == alert.reason == (
+        "OpenAI credits or quota exhausted; check billing."
+    )
 
 
 async def test_alert_loop_retries_legacy_webhook_after_cooldown(
@@ -746,7 +745,7 @@ async def test_late_terminal_failure_does_not_alert_or_change_resolved_video(
         record,
         settings,
         async_queue_store,
-        transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
+        transcribe=FakeTranscribe(raises=TranscribeError(status_code=400)),
         now=2,
     )
 
@@ -780,7 +779,7 @@ async def test_outbox_failure_does_not_change_video_outcome(
         record,
         settings,
         async_queue_store,
-        transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
+        transcribe=FakeTranscribe(raises=TranscribeError(status_code=400)),
         now=1,
     )
     assert queue_store.next_due(now=999999) is None

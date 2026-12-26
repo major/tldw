@@ -1,9 +1,9 @@
 """Tests for the tldw.transcribe OpenAI gpt-transcribe seam.
 
-Every test monkeypatches the module-level ``AsyncOpenAI`` with a local fake, so
-no request ever leaves the process (pytest-socket also blocks real TCP). The
-fake records the constructor and ``create`` kwargs for inspection and returns a
-canned result whose ``.text`` the production code reads.
+Adapter calls patch the SDK's ``AsyncOpenAI`` with a local fake, so no request
+leaves the process (pytest-socket also blocks real TCP). The fake records the
+constructor and ``create`` kwargs and returns canned results or raises real SDK
+exceptions to exercise normalization.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+from traceback import format_exception
 from typing import Any
 
 import httpx2
@@ -123,7 +124,7 @@ class FakeAsyncOpenAI:
 
 
 def _install_fake(monkeypatch: pytest.MonkeyPatch, **config: Any) -> FakeAsyncOpenAI:
-    """Patch ``tldw.transcribe.AsyncOpenAI`` and return the configured fake.
+    """Patch the lazily loaded SDK's constructor and return the configured fake.
 
     The production code calls ``AsyncOpenAI(api_key=..., base_url=...)``. The
     factory records those kwargs on the returned fake before handing it back.
@@ -140,7 +141,7 @@ def _install_fake(monkeypatch: pytest.MonkeyPatch, **config: Any) -> FakeAsyncOp
         """Keep placeholder audio away from real media tools."""
         yield [path]
 
-    monkeypatch.setattr(transcribe, "AsyncOpenAI", _factory)
+    monkeypatch.setattr(openai, "AsyncOpenAI", _factory)
     monkeypatch.setattr(transcribe, "audio_chunks", _chunks, raising=False)
     return fake
 
@@ -310,19 +311,23 @@ def test_transcribe_uses_provided_api_key(
     assert fake.init_kwargs["api_key"] == "sk-..."
 
 
-def test_transcribe_wraps_timeout_in_asyncio_wait_for(
+def test_transcribe_normalizes_the_adapter_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A slow SDK call is cut off by the timeout."""
+    """A slow SDK call is cut off and its deadline failure is retryable."""
     # Arrange
     audio_path = _audio_file(tmp_path)
     _install_fake(monkeypatch, result=_FakeResult("ok"), delay=0.05)
 
     # Act / Assert
-    with pytest.raises(asyncio.TimeoutError):
+    with pytest.raises(
+        transcribe.TranscribeError, match="Transcription timed out"
+    ) as caught:
         asyncio.run(
             transcribe.transcribe(audio_path, **_kwargs(audio_path, timeout_s=0.01))
         )
+    assert not caught.value.permanent
+    assert caught.value.status_code is None
 
 
 def test_transcribe_raises_transcribe_error_on_empty_api_key(
@@ -334,64 +339,90 @@ def test_transcribe_raises_transcribe_error_on_empty_api_key(
     _install_fake(monkeypatch, result=_FakeResult("ok"))
 
     # Act / Assert
-    with pytest.raises(transcribe.TranscribeError, match="api_key is required"):
+    with pytest.raises(
+        transcribe.TranscribeError, match="api_key is required"
+    ) as caught:
         asyncio.run(
             transcribe.transcribe(audio_path, **_kwargs(audio_path, api_key=""))
         )
-
-
-def test_transcribe_translates_api_status_error_to_transcribe_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """API status errors become TranscribeError with the status chained."""
-    # Arrange
-    audio_path = _audio_file(tmp_path)
-    original = _status_error(429)
-    _install_fake(monkeypatch, raises=original)
-
-    # Act / Assert
-    with pytest.raises(transcribe.TranscribeError) as exc_info:
-        asyncio.run(transcribe.transcribe(audio_path, **_kwargs(audio_path)))
-    assert exc_info.value.__cause__ is original
-    assert exc_info.value.status_code == 429
+    assert caught.value.permanent
 
 
 @pytest.mark.parametrize(
-    ("status", "code"),
-    [(429, "credit_balance_exhausted"), (400, "invalid_value")],
+    ("status", "permanent"), [(400, True), (408, True), (429, False), (503, False)]
 )
-async def test_transcribe_preserves_provider_failure_as_cause(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, code: str
+async def test_transcribe_normalizes_http_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, permanent: bool
 ) -> None:
-    """Provider failures retain their structured cause without producing text."""
-    # Arrange
+    """Keep HTTP status and its disposition without leaking the provider response."""
     audio_path = _audio_file(tmp_path)
-    request = httpx2.Request("POST", "https://example.test/v1/audio/transcriptions")
-    body = {"code": code, "message": "Provider failure"}
+    api_key = "sk-example"
+    message = f"provider-secret {api_key}"
+    request = httpx2.Request("POST", "https://example.test")
     original = openai.APIStatusError(
-        "Provider failure",
+        message,
         response=httpx2.Response(status, request=request),
-        body=body,
+        body={"code": "unknown-provider-code", "message": message},
     )
     _install_fake(monkeypatch, raises=original)
 
-    # Act
-    with pytest.raises(transcribe.TranscribeError) as exc_info:
+    with pytest.raises(transcribe.TranscribeError) as caught:
+        await transcribe.transcribe(audio_path, **_kwargs(audio_path, api_key=api_key))
+
+    assert caught.value.status_code == status
+    assert caught.value.permanent is permanent
+    assert caught.value.error_code is None
+    assert caught.value.detail == f"Transcription failed (HTTP {status})."
+    rendered = "".join(format_exception(caught.value))
+    assert "provider-secret" not in rendered and api_key not in rendered
+    assert audio_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "permanent", "detail"),
+    [
+        ("connection", False, "Transcription connection failed."),
+        ("timeout", False, "Transcription timed out."),
+        ("api", True, "Transcription API failed."),
+    ],
+)
+async def test_transcribe_normalizes_sdk_failures_without_http_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    permanent: bool,
+    detail: str,
+) -> None:
+    """Normalize SDK transport, timeout, and other API errors without HTTP status."""
+    audio_path = _audio_file(tmp_path)
+    request = httpx2.Request("POST", "https://example.test")
+    match kind:
+        case "connection":
+            original = openai.APIConnectionError(
+                request=request, message="provider-secret"
+            )
+        case "timeout":
+            original = openai.APITimeoutError(request=request)
+        case _:
+            original = openai.APIError("provider-secret", request, body="provider-secret")
+    _install_fake(monkeypatch, raises=original)
+
+    with pytest.raises(transcribe.TranscribeError) as caught:
         await transcribe.transcribe(audio_path, **_kwargs(audio_path))
 
-    # Assert
-    assert exc_info.value.status_code == status
-    assert exc_info.value.error_code == (code if status == 429 else None)
-    assert exc_info.value.__cause__ is original
-    assert original.body == body
-    assert audio_path.exists()
+    assert caught.value.status_code is None
+    assert caught.value.permanent is permanent
+    assert caught.value.detail == detail
+    assert "provider-secret" not in "".join(format_exception(caught.value))
 
 
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
         ({"error": {"type": "insufficient_quota"}}, "insufficient_quota"),
+        ({"code": "credit_balance_exhausted"}, "credit_balance_exhausted"),
         ({"code": "rate_limit_exceeded"}, "rate_limit_exceeded"),
+        ({"code": {"message": "secret"}}, None),
         ({"error": "secret"}, None),
         (None, None),
     ],
@@ -409,6 +440,13 @@ async def test_transcribe_classifies_safe_error_codes(
     with pytest.raises(transcribe.TranscribeError) as exc_info:
         await transcribe.transcribe(audio_path, **_kwargs(audio_path))
     assert exc_info.value.error_code == expected
+    assert exc_info.value.status_code == 429 and not exc_info.value.permanent
+    if expected in {"credit_balance_exhausted", "insufficient_quota"}:
+        assert exc_info.value.detail == (
+            "OpenAI credits or quota exhausted; check billing."
+        )
+    else:
+        assert exc_info.value.detail == "Transcription failed (HTTP 429)."
 
 
 def test_transcribe_forwards_prompt(
@@ -633,7 +671,7 @@ async def test_timeout_covers_preparation_and_requests(
 
     monkeypatch.setattr(transcribe, "audio_chunks", chunks)
     # Act / Assert
-    with pytest.raises(TimeoutError):
+    with pytest.raises(transcribe.TranscribeError, match="Transcription timed out"):
         await transcribe.transcribe(source, **_kwargs(source, timeout_s=0.06))
     assert len(fake.calls) == 1
 
@@ -651,7 +689,7 @@ async def test_timeout_covers_preparation_and_requests(
 )
 def test_reason_allowlist(category: str, expected: str | None) -> None:
     """Only fixed, recognized reason categories are exposed."""
-    assert transcribe.TranscribeError("secret", reason=category).reason == expected
+    assert transcribe.TranscribeError(reason=category).reason == expected
 
 
 async def test_permanent_preparation_failure_preserves_safe_classification(
@@ -716,7 +754,6 @@ async def test_provider_reason_is_safe_and_bounded(
         await transcribe.transcribe(source, **_kwargs(source))
     # Assert
     assert caught.value.reason == expected
-    assert caught.value.__cause__ is original
     assert "secret" not in str(caught.value) and "@everyone" not in str(caught.value)
 
 
@@ -740,6 +777,7 @@ async def test_preparation_failure_makes_no_request(
         transcribe.TranscribeError, match="Audio preparation failed"
     ) as caught:
         await transcribe.transcribe(source, **_kwargs(source))
+    assert not caught.value.permanent
     assert caught.value.status_code is None and not fake.calls and source.exists()
 
 
@@ -764,6 +802,17 @@ async def test_timeout_cancels_preparation(
 
     monkeypatch.setattr(transcribe, "audio_chunks", chunks)
     # Act / Assert
-    with pytest.raises(TimeoutError):
+    with pytest.raises(transcribe.TranscribeError, match="Transcription timed out"):
         await transcribe.transcribe(source, **_kwargs(source, timeout_s=0.01))
     assert cancelled and not fake.calls and source.exists()
+
+
+async def test_transcribe_does_not_normalize_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Caller cancellation propagates and still closes the upload handle."""
+    source = _audio_file(tmp_path)
+    fake = _install_fake(monkeypatch, raises=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await transcribe.transcribe(source, **_kwargs(source))
+    assert fake.calls[0]["file"].closed

@@ -9,6 +9,7 @@ the real ``renderer.format_video_line`` and observe stdout, so they exercise the
 whole path instead of mocking the parser or the renderer. The legacy allowlist
 concurrency test uses two in-process ASGI requests on the same event loop.
 Lifespan tests also exercise queue workers with SQLite and a mocked HTTP wire.
+An isolated process checks that importing the app does not load the transcription SDK.
 """
 
 from __future__ import annotations
@@ -19,10 +20,13 @@ import hmac as _hmac
 import json
 import logging
 import sqlite3
+import subprocess
+import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
+from textwrap import dedent
 from urllib.parse import parse_qs
 
 import httpx2
@@ -59,6 +63,35 @@ def client(settings: Settings) -> Iterator[TestClient]:
     app = create_app(settings)
     with TestClient(app) as c:
         yield c
+
+
+def test_app_import_does_not_load_openai_sdk() -> None:
+    """Import the app in an isolated interpreter without loading the provider SDK."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = dedent("""\
+        import sys
+        from pathlib import Path
+        import pytest_socket
+
+        pytest_socket.disable_socket()
+        source = Path(sys.argv[1])
+        sys.path.insert(0, str(source))
+        assert "openai" not in sys.modules, "OpenAI was already loaded at startup"
+
+        import tldw.app
+        assert Path(tldw.app.__file__).resolve() == source / "tldw" / "app.py"
+        assert not any(
+            name == "openai" or name.startswith("openai.") for name in sys.modules
+        ), "app import loaded the OpenAI SDK"
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(source)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_get_subscribe_challenge_echoed(client: TestClient) -> None:

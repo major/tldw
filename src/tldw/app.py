@@ -7,10 +7,10 @@ verification handler, and the POST notify handler. The POST handler optionally
 checks the HMAC signature, parses the Atom feed, and prints one line per video.
 When a new video is committed to the queue, the handler signals the worker.
 
-The lifespan subscribes every resolved channel at startup using a shared HTTP
-client. A background renewal loop then re-subscribes the same channels before
-the hub lease expires so notifications keep flowing. Operational alerts are
-delivered by a separate background task, independently of video processing.
+The lifespan awaits a bounded batch of hub subscriptions at startup using a
+shared HTTP client. A background renewal loop then re-subscribes the same
+channels in bounded batches before the hub lease expires. Operational alerts
+are delivered by a separate background task, independently of video processing.
 
 Settings are attached to ``app.state.settings`` so handlers can read them from
 the request without importing global state. The shared HTTP client is attached
@@ -24,7 +24,7 @@ import contextlib
 import hashlib
 import hmac
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from xml.etree import ElementTree as ET
 
@@ -51,6 +51,9 @@ logger = logging.getLogger(__name__)
 # Renew at 80% of the lease so we re-subscribe before expiry.
 RENEWAL_FRACTION: float = 0.8
 
+# Limit simultaneous subscription requests to the hub in startup and renewal.
+_HUB_SUBSCRIBE_CONCURRENCY = 4
+
 # Query parameter names used by the PubSubHubbub verification handshake. The
 # names contain dots, so they are read from the query string map rather than as
 # function parameters, which must be valid Python identifiers.
@@ -68,18 +71,42 @@ _SIGNATURE_HEADER = "X-Hub-Signature"
 _SIGNATURE_PREFIX = "sha1="
 
 
+async def _subscribe_batch(
+    client: httpx2.AsyncClient,
+    channel_ids: Sequence[str],
+    callback_url: str,
+    *,
+    secret: str | None,
+    renewal: bool = False,
+) -> None:
+    """Wait for a bounded batch of hub POSTs, logging failures per channel."""
+    action = "renewal subscribe" if renewal else "subscribe"
+    remaining = iter(channel_ids)
+
+    async def subscribe_remaining() -> None:
+        """Take the next channel from the shared iterator as each request finishes."""
+        for channel_id in remaining:
+            try:
+                await tldw_hub.subscribe(client, channel_id, callback_url, secret=secret)
+            except httpx2.HTTPStatusError as exc:
+                logger.warning(
+                    "%s failed for channel %s with status %s",
+                    action,
+                    channel_id,
+                    exc.response.status_code,
+                )
+            except Exception:
+                logger.exception("%s raised for channel %s", action, channel_id)
+
+    async with asyncio.TaskGroup() as tasks:
+        for _ in range(min(_HUB_SUBSCRIBE_CONCURRENCY, len(channel_ids))):
+            tasks.create_task(subscribe_remaining())
+
+
 async def _subscribe_resolved_channels(
     app: FastAPI, client: httpx2.AsyncClient
 ) -> None:
-    """Subscribe every resolved channel and log per-channel failures.
-
-    A missing callback URL or an empty channel list is not an error: the app
-    still starts so an operator can fix the configuration. Subscriptions run
-    serially, which keeps the startup order deterministic and the tests race
-    free. An HTTP error is logged at WARNING with the offending channel id, and
-    any other exception is logged at EXCEPTION level; in both cases the loop
-    continues so one bad channel does not block the rest.
-    """
+    """Wait for initial subscriptions, or log why there are none to attempt."""
     settings: Settings = app.state.settings
     if not settings.callback_url:
         logger.info("skipping subscribe: TLDW_CALLBACK_URL is not set")
@@ -93,22 +120,9 @@ async def _subscribe_resolved_channels(
     if not channel_ids:
         logger.info("skipping subscribe: no channel ids resolved")
         return
-    for channel_id in channel_ids:
-        try:
-            await tldw_hub.subscribe(
-                client,
-                channel_id,
-                settings.callback_url,
-                secret=settings.hub_secret,
-            )
-        except httpx2.HTTPStatusError as exc:
-            logger.warning(
-                "subscribe failed for channel %s with status %s",
-                channel_id,
-                exc.response.status_code,
-            )
-        except Exception:
-            logger.exception("subscribe raised for channel %s", channel_id)
+    await _subscribe_batch(
+        client, channel_ids, settings.callback_url, secret=settings.hub_secret
+    )
 
 
 def renewal_delay(lease_seconds: int, fraction: float = RENEWAL_FRACTION) -> float:
@@ -131,9 +145,8 @@ async def _renewal_loop(
 
     Returns early when the callback URL is missing or no channels resolve. On
     each cycle it sleeps for ``renewal_delay(DEFAULT_LEASE_SECONDS)`` seconds,
-    then re-subscribes every channel. Per-channel failures (HTTP errors, other
-    exceptions) are logged but never break the loop so a single bad channel
-    cannot strand the others.
+    then waits for the bounded subscription batch to finish before starting
+    the next cycle.
     """
     settings: Settings = app.state.settings
     if not settings.callback_url:
@@ -149,24 +162,13 @@ async def _renewal_loop(
     delay = renewal_delay(tldw_hub.DEFAULT_LEASE_SECONDS)
     while True:
         await sleep(delay)
-        for channel_id in channel_ids:
-            try:
-                await tldw_hub.subscribe(
-                    client,
-                    channel_id,
-                    settings.callback_url,
-                    secret=settings.hub_secret,
-                )
-            except httpx2.HTTPStatusError as exc:
-                logger.warning(
-                    "renewal subscribe failed for channel %s with status %s",
-                    channel_id,
-                    exc.response.status_code,
-                )
-            except Exception:
-                logger.exception(
-                    "renewal subscribe raised for channel %s", channel_id
-                )
+        await _subscribe_batch(
+            client,
+            channel_ids,
+            settings.callback_url,
+            secret=settings.hub_secret,
+            renewal=True,
+        )
 
 
 async def _filter_known_channels(

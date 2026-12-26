@@ -271,7 +271,7 @@ uv run tldw                 # starts the server on 0.0.0.0:8000
 uv run python -m tldw
 ```
 
-On startup `tldw` prints one log line per channel it subscribes to. On shutdown the lifespan cancels the renewal task and closes the shared HTTP client. :arrows_counterclockwise:
+Startup waits for the initial hub subscription batch to finish. Startup and renewal each send up to four subscription requests at a time, and a failed request is logged without stopping the other channels. On shutdown the lifespan cancels the renewal task and closes the shared HTTP client. :arrows_counterclockwise:
 
 ### Human-readable logs :mag:
 

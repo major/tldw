@@ -643,11 +643,17 @@ def test_lifespan_continues_when_hub_returns_non_2xx(
 ) -> None:
     """A non-2xx subscribe logs a warning for that channel and the loop continues."""
     # Arrange
-    responses = [httpx2.Response(202), httpx2.Response(400, text="bad topic")]
-    transport = make_capturing_transport(
-        captured_hub_requests, responses, default_status=202
+    def hub_response(request: httpx2.Request) -> httpx2.Response:
+        """Reject the second channel's topic regardless of request order."""
+        captured_hub_requests.append(request)
+        form = parse_qs(request.content.decode("utf-8"))
+        if form["hub.topic"] == [_TOPIC_2]:
+            return httpx2.Response(400, text="bad topic")
+        return httpx2.Response(202)
+
+    app = create_app(
+        settings_with_channels, transport=httpx2.MockTransport(hub_response)
     )
-    app = create_app(settings_with_channels, transport=transport)
 
     # Act
     with caplog.at_level(logging.WARNING):

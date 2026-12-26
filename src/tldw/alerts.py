@@ -10,9 +10,9 @@ from datetime import UTC, datetime
 
 import httpx2
 
-from tldw import discord
 from tldw.async_queue import AsyncQueueStore
 from tldw.config import Settings
+from tldw.discord_transport import send_alert
 from tldw.queue import CircuitAlert, FailureAlert, QueueStore
 from tldw.topics import TopicRegistry, resolve_saved_routes
 
@@ -103,7 +103,7 @@ async def flush_failure_alert(
         if alert is None:
             return None
         await asyncio.wait_for(
-            discord.send_alert(
+            send_alert(
                 client,
                 routes[alert.topic_id],
                 _alert_content(alert),

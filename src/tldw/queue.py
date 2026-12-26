@@ -12,7 +12,8 @@ Enqueue is idempotent. Inserts ignore conflicts on ``video_id``, so the hub
 delivering the same notification twice, or a renewal and a fresh notification
 racing, only ever produces one row. Records start with a terminal state of
 NULL, meaning "pending"; once the worker resolves a video it stamps a
-``TerminalState`` so pending lookups stop returning it.
+``TerminalState`` so pending lookups stop returning it. The transition and
+its failure alert, if any, become visible together to other connections.
 
 Each store belongs to the thread that opened it. Async code uses
 ``tldw.async_queue.AsyncQueueStore`` to keep blocking SQLite work off the
@@ -45,8 +46,10 @@ from pathlib import Path
 
 from tldw.feed import VideoEntry
 
+# Public types and entry points for the persisted queue.
 __all__ = [
     "TerminalState",
+    "FailureAlertPolicy",
     "QueueRecord",
     "QueueStore",
     "YouTubeCircuit",
@@ -145,6 +148,15 @@ class TerminalState(StrEnum):
     GIVE_UP_UNAVAILABLE = "GIVE_UP_UNAVAILABLE"
     GIVE_UP_RATE_LIMITED_DEAD = "GIVE_UP_RATE_LIMITED_DEAD"
     GIVE_UP_AUDIO = "GIVE_UP_AUDIO"
+
+
+class FailureAlertPolicy(StrEnum):
+    """Whether a terminal transition may commit without its failure alert."""
+
+    # Roll back the transition and propagate a failure to persist the alert.
+    REQUIRED = "required"
+    # Discard a failed alert insert but still persist the terminal transition.
+    BEST_EFFORT = "best_effort"
 
 
 @dataclass(frozen=True, slots=True)
@@ -721,24 +733,57 @@ class QueueStore:
         *,
         detail: str | None = None,
         failure_alert: tuple[str, str] | None = None,
+        alert_policy: FailureAlertPolicy = FailureAlertPolicy.REQUIRED,
+        now: float | None = None,
     ) -> None:
-        """Stamp ``state`` on a record so next_due stops returning it.
+        """Resolve a pending video and optionally persist its failure alert.
 
-        This never clears an existing terminal state: once a video is resolved
-        it stays resolved. Calling twice with the same state is a no-op on the
-        second call because the WHERE clause no longer matches.
-        An optional (stage, reason) alert commits with the state transition.
+        Missing and already-terminal videos are unchanged and create no alerts.
+        If provided, the (stage, safe reason) alert uses ``now`` or the current
+        time and preserves the first alert for the video and stage. A new alert
+        is only visible after the terminal outcome commits with it.
+
+        The default required policy rolls back the transition if the insert
+        fails. Best effort rolls back the failed insert but still attempts to
+        commit the transition. A state update or commit error propagates under
+        either policy.
         """
         self._ensure_open()
+        # Reuse the pending-only update if SQLite aborts the whole transaction.
+        update = (
+            "UPDATE videos SET terminal_state = ?, detail = ? "
+            "WHERE video_id = ? AND terminal_state IS NULL"
+        )
+        params = (state.value, detail, video_id)
         with self._conn:
-            updated = self._conn.execute(
-                "UPDATE videos SET terminal_state = ?, detail = ? "
-                "WHERE video_id = ? AND terminal_state IS NULL",
-                (state.value, detail, video_id),
-            )
-            if updated.rowcount and failure_alert is not None:
-                stage, reason = failure_alert
-                self._insert_failure_alert(video_id, stage, reason, False, time.time())
+            updated = self._conn.execute(update, params)
+            if updated.rowcount == 0 or failure_alert is None:
+                return
+            stage, reason = failure_alert
+            created_at = time.time() if now is None else now
+            if alert_policy is not FailureAlertPolicy.BEST_EFFORT:
+                self._insert_failure_alert(video_id, stage, reason, False, created_at)
+                return
+
+            # A failed statement can leave partial writes (for example, an
+            # AFTER INSERT trigger using RAISE(FAIL)). Undo just the outbox work.
+            self._conn.execute("SAVEPOINT terminal_alert")
+            try:
+                self._insert_failure_alert(video_id, stage, reason, False, created_at)
+            except Exception as exc:
+                logger.warning(
+                    "could not persist failure alert: video=%s stage=%s error=%s",
+                    video_id,
+                    stage,
+                    type(exc).__name__,
+                )
+                if not self._conn.in_transaction:
+                    # SQLite rolled back the whole transaction; only retry the
+                    # guarded terminal update, never the optional alert.
+                    self._conn.execute(update, params)
+                    return
+                self._conn.execute("ROLLBACK TO terminal_alert")
+            self._conn.execute("RELEASE terminal_alert")
 
     def enqueue_failure_alert(
         self,
@@ -749,7 +794,10 @@ class QueueStore:
         *,
         now: float | None = None,
     ) -> None:
-        """Persist the first failure for a video and stage."""
+        """Seed a standalone outbox row, e.g. for historical alert fixtures.
+
+        Worker terminal failures must use ``mark_terminal`` instead.
+        """
         self._ensure_open()
         with self._conn:
             self._insert_failure_alert(
@@ -761,8 +809,9 @@ class QueueStore:
     ) -> None:
         """Insert the alert within the caller's transaction."""
         self._conn.execute(
-            "INSERT OR IGNORE INTO failure_alerts "
-            "(video_id, stage, reason, retrying, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO failure_alerts "
+            "(video_id, stage, reason, retrying, created_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(video_id, stage) DO NOTHING",
             (video_id, stage, reason, retrying, now),
         )
 

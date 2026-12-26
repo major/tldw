@@ -13,7 +13,7 @@ import httpx2
 import openai
 import pytest
 
-from helpers import make_capturing_transport, make_settings, make_video_entry
+from helpers import make_capturing_transport, make_settings, make_video_entry, read_queue_row
 from tldw import alerts, worker
 from tldw.async_queue import AsyncQueueStore
 from tldw.audio import DownloadResult, ProbeState
@@ -45,26 +45,39 @@ async def _open_alert_store(path: Path) -> AsyncGenerator[AsyncQueueStore]:
 
 
 def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:
-    """Only the first failure per stage is stored, including after restart."""
-    # Arrange
+    """A transition preserves an older alert and later calls are no-ops."""
     path = tmp_path / "queue.db"
-    store = QueueStore(path)
-    store.enqueue(make_video_entry("video1"), now=1)
-    store.enqueue_failure_alert("video1", "download", "first", False, now=2)
-    store.enqueue_failure_alert("video1", "download", "second", False, now=3)
-    store.close()
-    store = QueueStore(path)
-    alert = store.next_failure_alert()
-    assert alert is not None
-    assert (alert.reason, alert.retrying) == ("first", False)
-    store.mark_failure_alert_sent(alert.video_id, alert.stage, now=4)
-    # Act
-    store.enqueue_failure_alert("video1", "download", "third", False, now=5)
-    store.close()
-    store = QueueStore(path)
-    # Assert
-    assert store.next_failure_alert() is None
-    store.close()
+    with closing(QueueStore(path)) as store:
+        store.enqueue(make_video_entry("video1"), now=1)
+        store.enqueue_failure_alert("video1", "download", "first", False, now=2)
+        store.mark_terminal(
+            "video1",
+            TerminalState.GIVE_UP_UNAVAILABLE,
+            detail="unavailable",
+            failure_alert=("download", "second"),
+            now=3,
+        )
+    with closing(QueueStore(path)) as store:
+        alert = store.next_failure_alert()
+        assert alert is not None
+        assert (alert.reason, alert.retrying, alert.created_at) == ("first", False, 2)
+        assert alert.current_terminal_state == TerminalState.GIVE_UP_UNAVAILABLE
+        assert alert.current_detail == "unavailable"
+        store.mark_failure_alert_sent(alert.video_id, alert.stage, now=4)
+        store.mark_terminal(
+            "video1",
+            TerminalState.GIVE_UP_AUDIO,
+            detail="audio failed",
+            failure_alert=("transcription", "third"),
+            now=5,
+        )
+    with closing(QueueStore(path)) as store:
+        assert store.next_failure_alert() is None
+        row = read_queue_row(path, "video1")
+        assert (row["terminal_state"], row["detail"]) == (
+            TerminalState.GIVE_UP_UNAVAILABLE,
+            "unavailable",
+        )
 
 
 @pytest.mark.parametrize(
@@ -433,10 +446,10 @@ async def test_terminal_failure_alert_always_sees_terminal_disposition(
     queue_store: QueueStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An alert drain between worker operations cannot see a pending outcome."""
+    """An independent reader only sees an alert with its committed disposition."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
-    queue_store.enqueue(make_video_entry("video1"), now=1)
-    record = queue_store.next_due(now=1)
+    queue_store.enqueue(make_video_entry("video1"), now=0)
+    record = queue_store.next_due(now=0)
     assert record is not None
     run = async_queue_store.run
 
@@ -448,9 +461,11 @@ async def test_terminal_failure_alert_always_sees_terminal_disposition(
     ) -> R:
         """Give the alert drain a lookup between each pair of worker operations."""
         result = await run(operation, *args, **kwargs)
-        alert = await run(QueueStore.next_failure_alert, topic_ids=("default",))
+        alert = queue_store.next_failure_alert(topic_ids=("default",))
         if alert is not None:
             assert alert.current_terminal_state == TerminalState.GIVE_UP_AUDIO
+            assert alert.current_detail == "Transcription failed (HTTP 400)."
+            assert alert.created_at == 0
         return result
 
     monkeypatch.setattr(async_queue_store, "run", run_then_poll)
@@ -460,7 +475,7 @@ async def test_terminal_failure_alert_always_sees_terminal_disposition(
         settings,
         async_queue_store,
         transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
-        now=1,
+        now=0,
     )
     assert queue_store.next_failure_alert() is not None
 
@@ -511,12 +526,16 @@ async def test_transcription_reason_is_safe_in_alert_detail_and_log(
     assert "400" in caplog.text
 
 
+@pytest.mark.parametrize("user_id", [None, USER], ids=["disabled", "enabled"])
 async def test_fallback_api_error_never_persists_provider_text(
-    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
+    tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
+    queue_store: QueueStore,
+    user_id: str | None,
 ) -> None:
-    """The direct SDK error fallback stores a fixed terminal detail."""
+    """The SDK fallback stores a fixed reason and alerts only when enabled."""
     # Arrange
-    settings = make_settings(tmp_path, discord_alert_user_id=USER)
+    settings = make_settings(tmp_path, discord_alert_user_id=user_id)
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
     assert record is not None
@@ -537,6 +556,11 @@ async def test_fallback_api_error_never_persists_provider_text(
         "SELECT detail FROM videos WHERE video_id = ?", ("video1",)
     ).fetchone()[0]
     assert detail == "Transcription API failed."
+    alert = queue_store.next_failure_alert()
+    if user_id is None:
+        assert alert is None
+    else:
+        assert alert is not None and alert.reason == detail
 
 
 @pytest.mark.parametrize("permanent", [False, True])
@@ -677,21 +701,79 @@ async def test_not_ready_and_old_terminal_are_silent(
     assert queue_store.next_failure_alert() is None
 
 
-async def test_outbox_failure_does_not_change_video_outcome(
+async def test_failed_terminal_update_leaves_no_sendable_alert(
     tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:
-    """A broken outbox cannot prevent a permanent failure from resolving."""
+    """A download give-up that cannot finalize leaves no alert for the drainer."""
+    settings = make_settings(tmp_path, discord_alert_user_id=USER)
+    queue_store.enqueue(make_video_entry("video1"), now=1)
+    record = queue_store.next_due(now=1)
+    assert record is not None
+    with closing(sqlite3.connect(settings.queue_file)) as db, db:
+        db.execute(
+            "CREATE TRIGGER broken_terminal AFTER UPDATE OF terminal_state ON videos "
+            "BEGIN SELECT RAISE(FAIL, 'terminal update failed'); END"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="terminal update failed"):
+        await worker._download_stage(
+            record,
+            settings,
+            async_queue_store,
+            download_audio=FakeDownload(
+                [DownloadResult(ProbeState.UNAVAILABLE, None, "video is private")]
+            ),
+            now=1,
+        )
+
+    pending = queue_store.next_due(now=1)
+    assert pending is not None and pending.video_id == record.video_id
+    assert queue_store.next_failure_alert() is None
+
+
+async def test_late_terminal_failure_does_not_alert_or_change_resolved_video(
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
+) -> None:
+    """A stale worker cannot attach a new failure alert to a resolved video."""
+    settings = make_settings(tmp_path, discord_alert_user_id=USER)
+    queue_store.enqueue(make_video_entry("video1"), now=1)
+    record = queue_store.next_due(now=1)
+    assert record is not None
+    queue_store.mark_terminal(record.video_id, TerminalState.DONE, detail="llm_embeds")
+
+    await worker._transcribe_stage(
+        tmp_path / "audio",
+        record,
+        settings,
+        async_queue_store,
+        transcribe=FakeTranscribe(raises=TranscribeError("bad", status_code=400)),
+        now=2,
+    )
+
+    row = read_queue_row(settings.queue_file, record.video_id)
+    assert (row["terminal_state"], row["detail"]) == (TerminalState.DONE, "llm_embeds")
+    assert queue_store.next_failure_alert() is None
+
+
+@pytest.mark.parametrize("conflict_action", ["ABORT", "FAIL", "ROLLBACK"])
+async def test_outbox_failure_does_not_change_video_outcome(
+    tmp_path: Path,
+    async_queue_store: AsyncQueueStore,
+    queue_store: QueueStore,
+    conflict_action: str,
+) -> None:
+    """A failed optional insert leaves only the intended terminal disposition."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
     assert record is not None
 
-    # Reject inserts from either connection so the worker exercises its usual
-    # error handling without replacing any of the real queue operations.
+    # An AFTER trigger with FAIL leaves the inserted row in the transaction;
+    # ROLLBACK instead undoes the whole transaction, not just the insert.
     with closing(sqlite3.connect(settings.queue_file)) as db, db:
         db.execute(
-            "CREATE TRIGGER broken_outbox BEFORE INSERT ON failure_alerts "
-            "BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END"
+            "CREATE TRIGGER broken_outbox AFTER INSERT ON failure_alerts "
+            f"BEGIN SELECT RAISE({conflict_action}, 'outbox unavailable'); END"
         )
     await worker._transcribe_stage(
         tmp_path / "audio",

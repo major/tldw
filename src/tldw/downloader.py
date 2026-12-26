@@ -8,8 +8,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tldw.audio import DownloadResult, ProbeState
-from tldw.download_runner import RESULT, DownloadRequest
+from tldw.download_protocol import RESULT, DownloadRequest, DownloadResult, ProbeState
 
 logger = logging.getLogger(__name__)
 _COMMAND = (sys.executable, "-m", "tldw.download_runner")

@@ -235,6 +235,11 @@ class QueueStore:
             self._conn.execute(
                 "ALTER TABLE videos ADD COLUMN topic_id TEXT NOT NULL DEFAULT 'default'"
             )
+        # Retrying failures used to be persisted as alert rows. They are now
+        # deliberately silent, so remove historical rows on open: unsent ones
+        # could still post, and sent or unsent both held the (video_id, stage)
+        # key against a later terminal failure.
+        self._conn.execute("DELETE FROM failure_alerts WHERE retrying = 1")
         self._conn.commit()
 
     def _ensure_open(self) -> None:

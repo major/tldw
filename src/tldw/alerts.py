@@ -26,8 +26,12 @@ def record_failure(
     retrying: bool,
     now: float | None = None,
 ) -> None:
-    """Record an actual failure before changing the video's queue state."""
-    if not settings.discord_alert_user_id:
+    """Record an actual failure before changing the video's queue state.
+
+    Retryable failures stay in worker logs; only terminal failures create an
+    alert row so a retrying video does not post repeatedly to Discord.
+    """
+    if retrying or not settings.discord_alert_user_id:
         return
     try:
         store.enqueue_failure_alert(record.video_id, stage, reason, retrying, now=now)

@@ -3,7 +3,9 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import openai
@@ -34,16 +36,16 @@ def test_outbox_keeps_first_failure_across_reopen(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     store = QueueStore(path)
     store.enqueue(make_video_entry("video1"), now=1)
-    store.enqueue_failure_alert("video1", "download", "first", True, now=2)
+    store.enqueue_failure_alert("video1", "download", "first", False, now=2)
     store.enqueue_failure_alert("video1", "download", "second", False, now=3)
     store.close()
     store = QueueStore(path)
     alert = store.next_failure_alert()
     assert alert is not None
-    assert (alert.reason, alert.retrying) == ("first", True)
+    assert (alert.reason, alert.retrying) == ("first", False)
     store.mark_failure_alert_sent(alert.video_id, alert.stage, now=4)
     # Act
-    store.enqueue_failure_alert("video1", "download", "third", True, now=5)
+    store.enqueue_failure_alert("video1", "download", "third", False, now=5)
     store.close()
     store = QueueStore(path)
     # Assert
@@ -118,7 +120,7 @@ async def test_circuit_alerts_survive_restart_and_precede_video_failures(
     path = tmp_path / "queue.db"
     store = QueueStore(path)
     store.enqueue(make_video_entry("video1"), now=1)
-    store.enqueue_failure_alert("video1", "analysis", "Failed.", True, now=2)
+    store.enqueue_failure_alert("video1", "analysis", "Failed.", False, now=2)
     store.open_circuit(
         blocked_until=1000, failure_count=1, reason="HTTP 429", now=100,
         topic_id="default",
@@ -295,6 +297,83 @@ def test_existing_database_gains_empty_outbox(tmp_path: Path) -> None:
     store.close()
 
 
+async def test_reopen_removes_legacy_retrying_alerts_and_preserves_state(
+    tmp_path: Path,
+) -> None:
+    """An upgraded outbox drops retrying rows without losing terminal state."""
+    settings = make_settings(
+        tmp_path,
+        discord_alert_user_id=USER,
+        discord_webhook_url="https://discord.test/hook",
+    )
+    path = tmp_path / "queue.db"
+    store = QueueStore(path)
+    for video_id in ("legacy-sent", "legacy-unsent", "kept-alert"):
+        store.enqueue(make_video_entry(video_id), now=1)
+    store.mark_terminal("kept-alert", TerminalState.DONE, detail="llm_error")
+    store.enqueue_failure_alert(
+        "kept-alert", "analysis", "kept terminal failure", False, now=2
+    )
+    store.open_circuit(
+        blocked_until=1000,
+        failure_count=1,
+        reason="HTTP 429",
+        now=100,
+        topic_id="default",
+    )
+    circuit_alert = store.next_circuit_alert(topic_ids={"default"})
+    assert circuit_alert is not None
+    store.mark_circuit_alert_sent(circuit_alert.id)
+    store.close()
+
+    # Simulate rows left behind by an older build that persisted retrying
+    # alerts: one already sent and one still pending delivery.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO failure_alerts "
+            "(video_id, stage, reason, retrying, created_at, sent_at) "
+            "VALUES (?, ?, ?, 1, ?, ?)",
+            [
+                ("legacy-sent", "analysis", "stale sent retry", 3.0, 10.0),
+                ("legacy-unsent", "analysis", "stale unsent retry", 4.0, None),
+            ],
+        )
+
+    store = QueueStore(path)
+    preserved_circuit = store.read_circuit()
+    assert store.counts() == {"pending": 2, TerminalState.DONE: 1}
+    assert preserved_circuit.blocked_until == 1000
+    assert preserved_circuit.failure_count == 1
+    assert preserved_circuit.reason == "HTTP 429"
+    preserved_alert = store.next_failure_alert()
+    assert preserved_alert is not None
+    assert preserved_alert.video_id == "kept-alert"
+    assert preserved_alert.reason == "kept terminal failure"
+
+    # The legacy retry keys are free for later terminal alerts at the same stage.
+    for video_id in ("legacy-sent", "legacy-unsent"):
+        store.mark_terminal(
+            video_id,
+            TerminalState.DONE,
+            detail="llm_error",
+            failure_alert=("analysis", f"terminal failure for {video_id}"),
+        )
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+    async with httpx2.AsyncClient(transport=transport) as client:
+        for _ in range(3):
+            assert await alerts.flush_failure_alert(settings, store, client)
+    store.close()
+
+    contents = [json.loads(request.content)["content"] for request in requests]
+    assert len(contents) == 3
+    assert {content.split("Reason: ", 1)[1].splitlines()[0] for content in contents} == {
+        "kept terminal failure",
+        "terminal failure for legacy-sent",
+        "terminal failure for legacy-unsent",
+    }
+
+
 @pytest.mark.parametrize("value", ["123", "x" * 18, "1" * 21])
 def test_alert_user_id_rejects_invalid_values(value: str) -> None:
     """Reject invalid Discord snowflakes at configuration time."""
@@ -305,19 +384,20 @@ def test_alert_user_id_rejects_invalid_values(value: str) -> None:
 @pytest.mark.parametrize(
     ("status", "code", "expected", "retrying"),
     [
-        (429, "insufficient_quota", "check billing", True),
+        (429, "insufficient_quota", None, True),
         (400, None, "HTTP 400", False),
     ],
 )
 async def test_transcription_failure_is_queued(
     tmp_path: Path,
     queue_store: QueueStore,
+    caplog: pytest.LogCaptureFixture,
     status: int,
     code: str | None,
-    expected: str,
+    expected: str | None,
     retrying: bool,
 ) -> None:
-    """Quota and permanent errors produce safe alerts with the right disposition."""
+    """Only permanent transcription errors create an alert; retries log safely."""
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
     queue_store.enqueue(make_video_entry("video1"), now=1)
     record = queue_store.next_due(now=1)
@@ -333,9 +413,15 @@ async def test_transcription_failure_is_queued(
         now=1,
     )
     alert = queue_store.next_failure_alert()
-    assert alert is not None
-    assert expected in alert.reason and "secret" not in alert.reason
-    assert alert.retrying is retrying
+    if retrying:
+        assert alert is None
+        assert queue_store.counts() == {"pending": 1}
+        assert "secret" not in caplog.text
+    else:
+        assert alert is not None
+        assert expected is not None and expected in alert.reason
+        assert "secret" not in alert.reason
+        assert alert.retrying is False
 
 
 @pytest.mark.parametrize(
@@ -413,9 +499,12 @@ async def test_fallback_api_error_never_persists_provider_text(
 
 @pytest.mark.parametrize("permanent", [False, True])
 async def test_local_preparation_failure_disposition(
-    tmp_path: Path, queue_store: QueueStore, permanent: bool
+    tmp_path: Path,
+    queue_store: QueueStore,
+    caplog: pytest.LogCaptureFixture,
+    permanent: bool,
 ) -> None:
-    """Only deterministic local preparation failures stop without retrying."""
+    """Only deterministic local preparation failures stop and create an alert."""
     # Arrange
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
     queue_store.enqueue(make_video_entry("video1"), now=1)
@@ -433,17 +522,23 @@ async def test_local_preparation_failure_disposition(
 
     # Assert
     alert = queue_store.next_failure_alert()
-    assert alert is not None
-    assert alert.retrying is not permanent
-    assert alert.current_terminal_state == ("GIVE_UP_AUDIO" if permanent else None)
-    assert "Audio duration is unavailable or invalid." in alert.reason
-    assert "secret" not in alert.reason and "HTTP" not in alert.reason
+    if permanent:
+        assert alert is not None
+        assert alert.retrying is False
+        assert alert.current_terminal_state == "GIVE_UP_AUDIO"
+        assert "Audio duration is unavailable or invalid." in alert.reason
+        assert "secret" not in alert.reason and "HTTP" not in alert.reason
+    else:
+        assert alert is None
+        assert queue_store.counts() == {"pending": 1}
+        assert "Audio duration is unavailable or invalid." in caplog.text
+        assert "secret" not in caplog.text and "HTTP" not in caplog.text
 
 
 async def test_quota_alert_takes_precedence_over_safe_reason(
     tmp_path: Path, queue_store: QueueStore
 ) -> None:
-    """Billing guidance wins over audio-specific guidance for quota errors."""
+    """Billing guidance wins over audio-specific guidance for permanent quota errors."""
     # Arrange
     settings = make_settings(tmp_path, discord_alert_user_id=USER)
     queue_store.enqueue(make_video_entry("video1"), now=1)
@@ -454,6 +549,7 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
         status_code=429,
         error_code="insufficient_quota",
         reason="duration_limit",
+        permanent=True,
     )
     # Act
     await worker._transcribe_stage(
@@ -467,6 +563,8 @@ async def test_quota_alert_takes_precedence_over_safe_reason(
     # Assert
     alert = queue_store.next_failure_alert()
     assert alert is not None
+    assert alert.retrying is False
+    assert alert.current_terminal_state == "GIVE_UP_AUDIO"
     assert "check billing" in alert.reason and "duration" not in alert.reason
 
 
@@ -565,3 +663,50 @@ async def test_outbox_failure_does_not_change_video_outcome(
     )
     assert queue_store.next_due(now=999999) is None
     assert queue_store.counts()[TerminalState.GIVE_UP_AUDIO] == 1
+
+
+async def test_repeated_retrying_download_failures_stay_silent(
+    tmp_path: Path, queue_store: QueueStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated transient download failures log without creating Discord alerts."""
+    # Arrange
+    settings = make_settings(
+        tmp_path,
+        discord_alert_user_id=USER,
+        audio_dir=tmp_path / "audio",
+        openai_api_key="sk-test",
+        poll_base_seconds=10,
+        poll_cap_seconds=10,
+        download_timeout_seconds=120,
+    )
+    queue_store.enqueue(make_video_entry("video1"), now=1000)
+    download = FakeDownload(
+        [DownloadResult(ProbeState.TIMEOUT, None, "download_timeout")] * 3
+    )
+    clock = [1000.0]
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    # Act
+    async with httpx2.AsyncClient() as client:
+        for now in (1000, 1010, 1020):
+            clock[0] = now
+            record = queue_store.next_due(now=now)
+            assert record is not None
+            await worker._process_record_audio(
+                record,
+                settings,
+                queue_store,
+                client,
+                download_audio=download,
+                compress_audio=FakeCompress(),
+                transcribe=FakeTranscribe(),
+                analyze=FakeAnalyze(),
+                send=CountingSend(),
+                send_embeds=CountingSendEmbeds(),
+                now=now,
+            )
+            assert queue_store.next_failure_alert() is None
+
+    # Assert
+    assert download.call_count == 3
+    assert queue_store.counts() == {"pending": 1}

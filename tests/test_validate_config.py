@@ -149,7 +149,9 @@ def test_blocked_disabled_backlog_is_safe(
         "[]",
         "channels: null",
         "channels: [{channel_id: 123}]",
+        "channels: [{channel_id: private-source-marker}]",
         "channels: [private-source-marker",
+        "? [private-source-marker]\n: []\n",
     ],
 )
 def test_malformed_legacy_file_exits_safely(
@@ -158,7 +160,7 @@ def test_malformed_legacy_file_exits_safely(
     capsys: pytest.CaptureFixture[str],
     content: str,
 ) -> None:
-    """Malformed YAML produces a controlled error without input values."""
+    """Legacy YAML and channel validation failures omit raw values in preflight."""
     from tldw.validate_config import main
 
     # Arrange

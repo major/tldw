@@ -88,7 +88,8 @@ def test_version_requires_integer(
         ("both_prompts", "choose exactly one prompt source"),
         ("no_prompt", "choose exactly one prompt source"),
         ("unknown_field", "extra_forbidden"),
-        ("invalid_channel", "channel_id"),
+        ("invalid_channel", "topics.<key>.channels.0.channel_id: string_pattern_mismatch"),
+        ("trailing_newline", "topics.<key>.channels.0.channel_id: string_pattern_mismatch"),
         ("duplicate_within", "duplicate active source"),
         ("duplicate_across", "duplicate active source"),
         ("missing_prompt", "cannot read prompt"),
@@ -118,6 +119,8 @@ def test_invalid_topic_details(
         topic["sentinel-secret"] = "sentinel-secret"
     elif change == "invalid_channel":
         topic["channels"][0]["channel_id"] = "sentinel-secret"
+    elif change == "trailing_newline":
+        topic["channels"][0]["channel_id"] += "\n"
     elif change == "duplicate_within":
         topic["channels"].append(topic["channels"][0])
     elif change == "duplicate_across":
@@ -129,9 +132,12 @@ def test_invalid_topic_details(
     path = tmp_path / "topics.yml"
     path.write_text(json.dumps(topic_document))
     # Act and assert
-    with pytest.raises(TopicConfigError, match=message) as exc:
+    with pytest.raises(TopicConfigError) as exc:
         load_topics(path, environ={"WEBHOOK": "sentinel-secret"})
-    assert "sentinel-secret" not in str(exc.value)
+    diagnostic = str(exc.value)
+    assert str(path) in diagnostic
+    assert message in diagnostic
+    assert "sentinel-secret" not in diagnostic
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -168,14 +174,24 @@ def test_prompt_preserves_crlf(tmp_path: Path, topic_document: dict) -> None:
     )
 
 
-def test_yaml_error_omits_source(tmp_path: Path) -> None:
-    """Syntax errors contain locations rather than secret source excerpts."""
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ("secret: sentinel-secret\nbroken: [\n", "invalid YAML at line 3, column 1"),
+        (
+            "topics:\n  sentinel-secret: 1\n  sentinel-secret: 2\n",
+            "line 3: duplicate mapping key",
+        ),
+        ("topics:\n  ? [sentinel-secret]\n  : 1\n", "line 2: invalid mapping key"),
+    ],
+)
+def test_yaml_error_omits_source(tmp_path: Path, document: str, message: str) -> None:
+    """Syntax and key errors report a location without echoing YAML contents."""
     from tldw.topics import TopicConfigError, load_topics
 
-    # Arrange
     path = tmp_path / "topics.yml"
-    path.write_text("secret: sentinel-secret\nbroken: [\n")
-    # Act and assert
-    with pytest.raises(TopicConfigError, match="line") as exc:
+    path.write_text(document)
+
+    with pytest.raises(TopicConfigError) as exc:
         load_topics(path)
-    assert "sentinel-secret" not in str(exc.value)
+    assert str(exc.value) == f"{path}: {message}"

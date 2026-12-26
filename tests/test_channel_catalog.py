@@ -51,6 +51,15 @@ def test_runtime_uses_shipped_yaml_catalog(monkeypatch: pytest.MonkeyPatch) -> N
     assert "UCMno7bbQKigk6RxiO0uv78g" in channel_ids
 
 
+def test_legacy_catalog_retains_channel_id_with_trailing_newline(tmp_path: Path) -> None:
+    """Keep the legacy regex match behavior and return the YAML scalar unchanged."""
+    channel_id = "UC_ywfvIR2JrnMuZt33y7QYQ"
+    catalog = tmp_path / "channels.yaml"
+    catalog.write_text(f"channels:\n  - channel_id: |\n      {channel_id}\n")
+
+    assert resolve_channel_ids(Settings(channel_ids_file=catalog)) == [f"{channel_id}\n"]
+
+
 def test_container_ships_only_yaml_channel_list() -> None:
     """Both container stages ship the YAML catalog, never a stale JSON copy."""
     # Arrange

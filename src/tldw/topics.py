@@ -12,7 +12,8 @@ from typing import Literal, Mapping
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from tldw.config import UniqueKeyLoader, YamlMappingError, _CHANNEL_ID_RE
+from tldw.yaml_support import UniqueKeyLoader, YamlMappingError
+from tldw.youtube import CHANNEL_ID_RE
 
 
 class TopicConfigError(ValueError):
@@ -28,7 +29,8 @@ class _Strict(BaseModel):
 class _Source(_Strict):
     """A configured source and optional label."""
 
-    channel_id: str = Field(pattern=_CHANNEL_ID_RE.pattern)
+    # Pass the pattern text so Pydantic keeps using its default regex engine.
+    channel_id: str = Field(pattern=CHANNEL_ID_RE.pattern)
     name: str | None = None
 
 
@@ -145,6 +147,8 @@ def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> Topi
         # Literal equality considers True equal to 1, so check the type explicitly.
         if type(raw.get("version")) is not int:
             raise TopicConfigError("version: expected integer 1")
+    except YamlMappingError as exc:
+        raise TopicConfigError(f"{path}: line {exc.line}: {exc}") from None
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = f"line {mark.line + 1}, column {mark.column + 1}" if mark else "document"
@@ -188,7 +192,7 @@ def load_topics(path: Path, *, environ: Mapping[str, str] | None = None) -> Topi
         raise TopicConfigError(f"{path}: {errors}") from None
     except OSError, UnicodeError:
         raise TopicConfigError(f"{path}: cannot read topics file") from None
-    except (TopicConfigError, YamlMappingError) as exc:
+    except TopicConfigError as exc:
         raise TopicConfigError(f"{path}: {exc}") from None
 
     topics: dict[str, Topic] = {}

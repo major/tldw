@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime
 
 import httpx2
 
 from tldw import discord
+from tldw.async_queue import AsyncQueueStore
 from tldw.config import Settings
 from tldw.queue import CircuitAlert, FailureAlert, QueueRecord, QueueStore
 from tldw.topics import TopicRegistry
 
+# Logger for alert persistence and delivery failures.
 logger = logging.getLogger(__name__)
 
 # Check for newly queued alerts this often when there is no deliverable work.
@@ -24,8 +26,8 @@ ALERT_RETRY_SECONDS: float = 60.0
 
 
 def record_failure(
-    settings: Settings,
     store: QueueStore,
+    settings: Settings,
     record: QueueRecord,
     stage: str,
     reason: str,
@@ -34,8 +36,9 @@ def record_failure(
 ) -> None:
     """Record an actual failure before changing the video's queue state.
 
-    Retryable failures stay in worker logs; only terminal failures create an
-    alert row so a retrying video does not post repeatedly to Discord.
+    Call from a synchronous queue operation. Retryable failures stay in
+    worker logs; only terminal failures create an alert row so a retrying
+    video does not post repeatedly to Discord.
     """
     if retrying or not settings.discord_alert_user_id:
         return
@@ -52,10 +55,12 @@ def record_failure(
 
 
 def _utc_time(timestamp: float) -> str:
+    """Format an alert timestamp in UTC for display in Discord."""
     return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def _alert_content(alert: CircuitAlert | FailureAlert) -> str:
+    """Render the circuit transition or the video's current disposition."""
     if isinstance(alert, CircuitAlert):
         if alert.blocked_until:
             status = "YouTube downloads paused."
@@ -92,9 +97,18 @@ def _alert_content(alert: CircuitAlert | FailureAlert) -> str:
     )
 
 
+def _next_alert(
+    store: QueueStore, topic_ids: Collection[str]
+) -> CircuitAlert | FailureAlert | None:
+    """Select a circuit alert first, without queue work interleaving the fallback."""
+    return store.next_circuit_alert(topic_ids=topic_ids) or store.next_failure_alert(
+        topic_ids=topic_ids
+    )
+
+
 async def flush_failure_alert(
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     now: float | None = None,
     *,
@@ -121,9 +135,7 @@ async def flush_failure_alert(
     ]
     alert = None
     try:
-        alert = store.next_circuit_alert(topic_ids=eligible) or store.next_failure_alert(
-            topic_ids=eligible
-        )
+        alert = await store.run(_next_alert, eligible)
         if alert is None:
             return None
         await asyncio.wait_for(
@@ -136,9 +148,11 @@ async def flush_failure_alert(
             timeout=10,
         )
         if isinstance(alert, CircuitAlert):
-            store.mark_circuit_alert_sent(alert.id)
+            await store.run(QueueStore.mark_circuit_alert_sent, alert.id)
         else:
-            store.mark_failure_alert_sent(alert.video_id, alert.stage, now=now)
+            await store.run(
+                QueueStore.mark_failure_alert_sent, alert.video_id, alert.stage, now=now
+            )
         return True
     except Exception as exc:
         logger.warning("could not deliver failure alert: %s", type(exc).__name__)
@@ -149,7 +163,7 @@ async def flush_failure_alert(
 
 async def alert_loop(
     settings: Settings,
-    store: QueueStore,
+    store: AsyncQueueStore,
     client: httpx2.AsyncClient,
     *,
     registry: TopicRegistry | None = None,

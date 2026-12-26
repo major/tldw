@@ -5,8 +5,7 @@ calls the path with GET to run the verification challenge, and it POSTs
 new-video notifications to the same path. This module owns the factory, the GET
 verification handler, and the POST notify handler. The POST handler optionally
 checks the HMAC signature, parses the Atom feed, and prints one line per video.
-Keeping the factory small lets each later commit add one concern, such as the
-renewal loop, without disturbing what is here.
+When a new video is committed to the queue, the handler signals the worker.
 
 The lifespan subscribes every resolved channel at startup using a shared HTTP
 client. A background renewal loop then re-subscribes the same channels before
@@ -214,16 +213,18 @@ def create_app(
 
     The settings are stored on ``app.state.settings`` so handlers can read them
     from the request. The lifespan opens a shared HTTP client, subscribes every
-    resolved channel at startup, starts the renewal loop, and cancels the loop
-    and closes the client on shutdown. Passing a transport lets tests hand in an
-    ``httpx2.MockTransport`` so the real ``hub.subscribe`` runs against a
-    recorded in-memory wire.
+    resolved channel, and runs the renewal loop and transcript worker. It
+    cancels the tasks before closing resources. Passing a transport lets tests
+    use an ``httpx2.MockTransport`` so the real ``hub.subscribe`` runs against
+    a recorded in-memory wire.
     """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        """Open the queue, subscribe, run the tasks, and clean up on exit."""
+        """Open the queue, share a wakeup event, and manage background tasks."""
         settings: Settings = app.state.settings
+        transcript_wakeup = asyncio.Event()
+        app.state.transcript_wakeup = transcript_wakeup
         channel_prompts = load_channel_prompts(settings.prompts_file)
         if settings.topics_file is not None:
             if any(
@@ -284,6 +285,7 @@ def create_app(
                         client,
                         registry=topics,
                         channel_prompts=channel_prompts,
+                        wakeup=transcript_wakeup,
                     )
                 )
             try:
@@ -303,6 +305,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app.state.settings = settings
     app.state.topics = None
+    app.state.transcript_wakeup = None
 
     @app.get("/version")
     async def version() -> dict[str, str]:
@@ -343,7 +346,8 @@ def create_app(
         raising would only cause it to hammer the callback.
 
         The handler stays async so the request body can be awaited without
-        blocking the event loop.
+        blocking the event loop. Only a successful new queue insert signals
+        the transcript worker.
         """
         body = await request.body()
 
@@ -410,6 +414,7 @@ def create_app(
             ]
 
         store = getattr(app.state, "queue", None)
+        wakeup: asyncio.Event | None = app.state.transcript_wakeup
         for entry in entries:
             if store is not None:
                 try:
@@ -430,6 +435,9 @@ def create_app(
                     # Treat the entry as shown so operators still see the video.
                     logger.exception("queue enqueue failed for %s", entry.video_id)
                     inserted = True
+                else:
+                    if inserted and wakeup is not None:
+                        wakeup.set()
             else:
                 # Without a store there is no way to detect duplicates, so
                 # every delivery is treated as new and printed.

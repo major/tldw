@@ -1,10 +1,9 @@
 """Tests for the tldw SQLite-backed transcript queue.
 
-These tests drive a real QueueStore against a real SQLite file under tmp_path;
-nothing is mocked. They pin the enqueue dedup rule, the ordering and filtering
-that next_due performs, the attempt and terminal-state bookkeeping, the counts
-summary, and the restart-durability path that is the whole reason the queue
-lives in SQLite. A raw sqlite3 reader helper is used where a value is only
+These tests drive a real QueueStore against a real SQLite file under tmp_path.
+They pin the enqueue dedup rule, the ordering and filtering of pending lookups,
+the attempt and terminal-state bookkeeping, the counts summary, and restart
+durability. A raw sqlite3 reader helper is used where a value is only
 reachable through a terminal row that next_due intentionally skips.
 """
 
@@ -229,6 +228,62 @@ def test_next_due_returns_none_when_empty(tmp_path: Path) -> None:
 
     # Assert
     assert record is None
+    store.close()
+
+
+def test_next_pending_returns_earliest_future_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pending lookup finds the earliest next attempt before it becomes due."""
+    now = 100.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    store = open_store(tmp_path / "queue.sqlite3")
+    store.enqueue(make_video_entry("later"), now=now, delay_seconds=30.0)
+    store.enqueue(make_video_entry("earlier"), now=now, delay_seconds=20.0)
+
+    record = store.next_pending()
+
+    assert record is not None
+    assert record.video_id == "earlier"
+    assert record.next_attempt_at == 120.0
+    assert store.next_due() is None
+    assert store.next_due(now=120.0) == record
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("audio_path", "transcript_path"),
+    [("/cached.webm", None), (None, "/cached.vtt")],
+    ids=["audio", "transcript"],
+)
+def test_next_pending_filters_by_topic_cache_and_state(
+    tmp_path: Path, audio_path: str | None, transcript_path: str | None
+) -> None:
+    """Earlier rows that fail any filter cannot hide the first eligible row."""
+    store = open_store(tmp_path / "queue.sqlite3")
+    store.enqueue(make_video_entry("done"), now=100.0, topic_id="news")
+    store.enqueue(make_video_entry("other-topic"), now=101.0, topic_id="other")
+    store.enqueue(make_video_entry("uncached"), now=102.0, topic_id="news")
+    store.enqueue(make_video_entry("eligible"), now=103.0, topic_id="news")
+    for video_id in ("done", "other-topic", "eligible"):
+        store.reschedule(video_id, audio_path=audio_path, transcript_path=transcript_path)
+    store.mark_terminal("done", TerminalState.DONE)
+    topic_ids = {"news", "sports"}
+
+    record = store.next_pending(topic_ids=topic_ids, cached_only=True)
+
+    assert record is not None
+    assert record.video_id == "eligible"
+    assert store.next_due(now=103.0, topic_ids=topic_ids, cached_only=True) == record
+    store.close()
+
+
+def test_next_pending_returns_none_for_empty_topic_set(tmp_path: Path) -> None:
+    """An explicit empty topic set matches no rows even when the queue isn't empty."""
+    store = open_store(tmp_path / "queue.sqlite3")
+    store.enqueue(make_video_entry(), now=100.0)
+
+    assert store.next_pending(topic_ids=set()) is None
     store.close()
 
 

@@ -5,7 +5,7 @@ a fake analyze, fake sends, and a fake sleep. The queue is a real ``QueueStore``
 on a ``tmp_path`` database so terminal-state, schedule, and artifact assertions
 read real persisted rows. No test touches the network or waits on a real sleep.
 ``_process_record_audio`` is tested directly for the per-record state machine,
-and ``transcript_loop`` is tested for the enqueue delay.
+and ``transcript_loop`` is tested for debounce, retry, and cooldown deadlines.
 """
 
 from __future__ import annotations
@@ -1322,38 +1322,54 @@ async def test_transcript_loop_transcribes_without_opencode(
     assert embeds.calls == 0
 
 
-async def test_transcript_loop_respects_enqueue_delay(
-    queue_store: QueueStore, tmp_path: Path
+@pytest.mark.parametrize("stage", ["debounce", "retry", "cooldown"])
+async def test_transcript_loop_waits_until_next_eligible_deadline(
+    queue_store: QueueStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
 ) -> None:
-    """A record enqueued with a delay is not downloaded until the delay elapses."""
-    # Arrange
+    """Poll periodically and probe at the deadline, without an extra idle poll."""
     settings = make_settings(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
         audio_dir=tmp_path / "audio",
         openai_api_key="sk-test",
     )
-    now = time.time()
-    queue_store.enqueue(make_video_entry("v1"), now=now, delay_seconds=300.0)
-    download = FakeDownload(
-        [DownloadResult(ProbeState.READY, str(_ready_raw(tmp_path)), None)]
+    now = 1000.0
+    deadline = now + DEFAULT_EMPTY_QUEUE_SLEEP + 15.0
+    monkeypatch.setattr(
+        worker, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now)
     )
+    queue_store.enqueue(
+        make_video_entry("v1"), now=now,
+        delay_seconds=deadline - now if stage == "debounce" else 0.0,
+    )
+    if stage == "retry":
+        queue_store.reschedule("v1", next_attempt_at=deadline)
+    elif stage == "cooldown":
+        queue_store.open_circuit(
+            blocked_until=deadline, failure_count=1, reason="HTTP 429",
+            now=now, topic_id=None,
+        )
+    download = FakeDownload([DownloadResult(ProbeState.NOT_READY, None, None)])
     delays: list[float] = []
 
-    # Act
-    with pytest.raises(asyncio.CancelledError):
-        await transcript_loop(
-            settings,
-            queue_store,
-            httpx2.AsyncClient(),
-            sleep=counting_sleep(delays, cancel_after=1),
-            download_audio=download,
-            compress_audio=FakeCompress(),
-            transcribe=FakeTranscribe(),
-            analyze=FakeAnalyze(result=make_takeaways(bullet_text="Bullet {i}")),
-        )
+    async def advance_clock(delay: float) -> None:
+        """Advance through idle waits, stopping at the first record pacing wait."""
+        nonlocal now
+        delays.append(delay)
+        if download.call_count:
+            assert now == deadline
+            raise asyncio.CancelledError
+        assert len(delays) <= 2, "did not process the record at its deadline"
+        now += delay
 
-    # Assert
-    assert download.call_count == 0
-    assert delays == [DEFAULT_EMPTY_QUEUE_SLEEP]
-    assert DEFAULT_RECORD_PACING != DEFAULT_EMPTY_QUEUE_SLEEP
+    async with httpx2.AsyncClient() as client:
+        with pytest.raises(asyncio.CancelledError):
+            await transcript_loop(
+                settings, queue_store, client, sleep=advance_clock, download_audio=download
+            )
+
+    assert download.call_count == 1
+    assert delays == [DEFAULT_EMPTY_QUEUE_SLEEP, 15.0, DEFAULT_RECORD_PACING]

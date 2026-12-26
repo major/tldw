@@ -43,7 +43,7 @@ from tldw.feed import VideoEntry, is_short_url, parse_atom
 from tldw.prompts import load_channel_prompts
 from tldw.queue import QueueStore
 from tldw.renderer import format_video_line
-from tldw.topics import TopicRegistry, load_topics
+from tldw.topics import TopicRegistry, load_topics, resolve_saved_routes
 
 __all__ = ["create_app", "renewal_delay"]
 
@@ -225,7 +225,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-        """Open shared resources and supervise the renewal, video, and alert tasks."""
+        """Supervise subscriptions and start drain tasks when saved routes exist."""
         settings: Settings = app.state.settings
         transcript_wakeup = asyncio.Event()
         app.state.transcript_wakeup = transcript_wakeup
@@ -261,15 +261,11 @@ def create_app(
                 resources.push_async_callback(store.close)
             app.state.queue = store
             topics: TopicRegistry | None = app.state.topics
-            drainable = (
-                {key for key, topic in topics.topics.items() if topic.webhook_url}
-                if topics is not None
-                else ({"default"} if settings.discord_webhook_url else set())
-            )
+            routes = resolve_saved_routes(topics, settings.discord_webhook_url)
             if store is not None:
                 routing_counts = await store.run(QueueStore.routing_counts)
                 for topic_id, counts in routing_counts.items():
-                    if topic_id not in drainable:
+                    if topic_id not in routes:
                         logger.warning(
                             "unroutable backlog topic=%s pending=%d alerts=%d",
                             topic_id,
@@ -278,7 +274,7 @@ def create_app(
             await _subscribe_resolved_channels(app, client)
             app.state.renewal_task = asyncio.create_task(_renewal_loop(app, client))
             app.state.alert_task = None
-            if store is None or not drainable:
+            if store is None or not routes:
                 # Without a queue and a usable destination, neither worker can drain.
                 app.state.transcript_task = None
             else:

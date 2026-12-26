@@ -172,6 +172,38 @@ async def test_circuit_alerts_survive_restart_and_precede_video_failures(
     assert "Stage: analysis" in failure
 
 
+async def test_legacy_alert_delivery_leaves_nondefault_alerts_pending(
+    tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
+) -> None:
+    """The legacy webhook sends default alerts without draining other saved topics."""
+    settings = make_settings(
+        tmp_path,
+        discord_alert_user_id=USER,
+        discord_webhook_url="https://discord.test/legacy",
+    )
+    queue_store.enqueue(make_video_entry("other-video"), now=1, topic_id="second")
+    queue_store.enqueue(make_video_entry("default-video"), now=2)
+    queue_store.enqueue_failure_alert("other-video", "analysis", "Failed.", False, now=3)
+    queue_store.enqueue_failure_alert("default-video", "analysis", "Failed.", False, now=4)
+    queue_store.open_circuit(
+        blocked_until=1000, failure_count=1, reason="HTTP 429", now=100,
+        topic_id="second",
+    )
+    requests: list[httpx2.Request] = []
+    transport = make_capturing_transport(requests, default_status=204)
+
+    async with httpx2.AsyncClient(transport=transport) as client:
+        assert await alerts.flush_failure_alert(settings, async_queue_store, client)
+        assert await alerts.flush_failure_alert(settings, async_queue_store, client) is None
+
+    (request,) = requests
+    assert request.url.path == "/legacy"
+    assert "default-video" in json.loads(request.content)["content"]
+    unsent = queue_store.next_failure_alert()
+    assert unsent is not None and unsent.topic_id == "second"
+    assert queue_store.next_circuit_alert(topic_ids=("second",)) is not None
+
+
 async def test_circuit_alert_failure_isolated_to_original_topic(
     tmp_path: Path, async_queue_store: AsyncQueueStore, queue_store: QueueStore
 ) -> None:

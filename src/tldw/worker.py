@@ -36,6 +36,7 @@ from tempfile import TemporaryDirectory
 import httpx2
 from pydantic import BaseModel
 
+from tldw.analyzer import AnalysisUnavailableError, OpenAIAnalyzer
 from tldw.async_queue import AsyncQueueStore
 from tldw.audio import (
     CompressError,
@@ -52,7 +53,6 @@ from tldw.discord import send as discord_send
 from tldw.discord import send_embeds as discord_send_embeds
 from tldw.outputs import Layout, default_layout
 from tldw.prompts import ChannelBriefing, trading_prompt
-from tldw.opencode import InvalidOpenCodeReply, OpenCodeAnalyzer, OpenCodeUnavailableError
 from tldw.queue import FailureAlertPolicy, QueueRecord, QueueStore, TerminalState
 from tldw.transcribe import TranscribeError, build_prompt, transcribe
 from tldw.topics import TopicRegistry, resolve_saved_routes
@@ -108,7 +108,7 @@ def _default_analyze_factory(
     settings: Settings, *, system_prompt: str, layout: Layout | None = None
 ) -> AnalyzeFn:
     """Build the production analyzer from settings. Returns a closure."""
-    analyzer = OpenCodeAnalyzer(settings, system_prompt=system_prompt, layout=layout)
+    analyzer = OpenAIAnalyzer(settings, system_prompt=system_prompt, layout=layout)
 
     async def _analyze(rendered: str, video_id: str, title: str) -> BaseModel:
         """Adapt the analyzer to the worker's callable signature."""
@@ -340,7 +340,7 @@ async def _run_loop(
                     else default_layout()
                 )
                 record_analyze = analyze
-                if record_analyze is None and settings.opencode_url:
+                if record_analyze is None and settings.llm_model:
                     prompt = topic.system_prompt if topic is not None else trading_prompt()
                     channel_prompt = (
                         channel_briefing.prompt
@@ -1054,7 +1054,7 @@ async def _llm_and_send_stage(
                     response = await analyze(text, record.video_id, record.title)
                 except Exception as exc:
                     failure = exc
-            if isinstance(failure, (TimeoutError, OpenCodeUnavailableError, InvalidOpenCodeReply)):
+            if isinstance(failure, (TimeoutError, AnalysisUnavailableError)):
                 if attempt < DEFAULT_MAX_LLM_ATTEMPTS:
                     logger.warning(
                         "LLM call failed for %s with %s; attempt %d of %d, retrying",

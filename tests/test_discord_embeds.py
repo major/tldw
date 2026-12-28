@@ -60,7 +60,7 @@ def test_standalone_discord_does_not_load_prompt_manifest_or_analysis() -> None:
         pytest_socket.disable_socket()
         source = Path(sys.argv[1])
         sys.path.insert(0, str(source))
-        forbidden = ("tldw.prompts", "tldw.llm", "tldw.opencode", "openai")
+        forbidden = ("tldw.prompts", "tldw.llm", "tldw.analyzer", "openai")
 
         import tldw.discord
         from tldw.takeaways import Takeaways

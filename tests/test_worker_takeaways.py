@@ -30,7 +30,7 @@ from tldw.async_queue import AsyncQueueStore
 from tldw.audio import DownloadResult
 from tldw.config import Settings
 from tldw.llm import Takeaways
-from tldw.opencode import InvalidOpenCodeReply, OpenCodeUnavailableError
+from tldw.analyzer import AnalysisError, AnalysisUnavailableError, InvalidAnalysisReply
 from tldw.queue import QueueRecord, QueueStore
 from tldw.worker import DEFAULT_MAX_LLM_ATTEMPTS, _process_record_audio
 
@@ -304,10 +304,10 @@ def _alert_count(path: Path, video_id: str) -> int:
     "exc",
     [
         TimeoutError(),
-        OpenCodeUnavailableError("OpenCode returned HTTP 503"),
-        InvalidOpenCodeReply("OpenCode returned invalid takeaway JSON"),
+        AnalysisUnavailableError("OpenAI summary request returned HTTP 503"),
+        InvalidAnalysisReply("OpenAI returned invalid takeaway JSON"),
     ],
-    ids=["builtin_timeout", "opencode_unavailable", "invalid_json"],
+    ids=["builtin_timeout", "openai_unavailable", "invalid_json"],
 )
 @pytest.mark.parametrize(("prior_attempts", "delay"), [(0, 30), (1, 60)], ids=["first", "second"])
 async def test_transient_llm_failure_reschedules_without_posting(
@@ -463,7 +463,7 @@ async def test_llm_attempts_at_cap_skips_analysis_and_posts_notice(
     assert row["detail"] == "llm_error"
 
 
-@pytest.mark.parametrize("exc", [TimeoutError(), InvalidOpenCodeReply()])
+@pytest.mark.parametrize("exc", [TimeoutError(), InvalidAnalysisReply()])
 async def test_final_transient_llm_failure_posts_error_notice_only(
     queue_store: QueueStore, tmp_path: Path, exc: Exception
 ) -> None:
@@ -508,13 +508,13 @@ async def test_final_transient_llm_failure_posts_error_notice_only(
     ("exc", "expected"),
     [
         (
-            ValueError("OpenCode did not complete a transcript read"),
-            "⚠️ Summary failed: ValueError: OpenCode did not complete a transcript read",
+            AnalysisError("OpenAI refused to summarize the transcript"),
+            "⚠️ Summary failed: AnalysisError: OpenAI refused to summarize the transcript",
         ),
         (_validation_error(), "⚠️ Summary failed: ValidationError"),
         (RuntimeError("weird"), "⚠️ Summary failed: RuntimeError: weird"),
     ],
-    ids=["missing_read", "validation", "catch_all"],
+    ids=["refusal", "validation", "catch_all"],
 )
 async def test_permanent_llm_failure_posts_error_notice_immediately(
     queue_store: QueueStore, tmp_path: Path, exc: BaseException, expected: str

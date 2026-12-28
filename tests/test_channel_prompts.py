@@ -67,8 +67,7 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
         callback_url=None,
         discord_webhook_url=destination,
         openai_api_key="test-key",
-        opencode_url="https://opencode.example.test",
-        opencode_password="test-password",
+        llm_model="gpt-6.2-sol",
         audio_dir=tmp_path / "audio",
     )
     transcript = tmp_path / "cached.txt"
@@ -120,7 +119,7 @@ async def test_worker_applies_channel_prompt_to_matching_cached_video(
             delivered.set()
         return httpx2.Response(204)
 
-    monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
+    monkeypatch.setattr(worker, "OpenAIAnalyzer", Analyzer)
     monkeypatch.setattr(worker, "DEFAULT_RECORD_PACING", 0)
     app = create_app(settings, transport=httpx2.MockTransport(respond))
 

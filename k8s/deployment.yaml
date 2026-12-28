@@ -65,12 +65,15 @@ spec:
               value: ""
             - name: TLDW_DISCORD_ALERT_USER_ID
               value: "559804419261071363"
-            # Audio transcription settings. Supply the API key from a Secret
+            # Shared transcription and summary settings. Supply the API key from a Secret
             # in production so it is not exposed in the pod spec.
             - name: TLDW_OPENAI_API_KEY
               value: ""
             - name: TLDW_OPENAI_BASE_URL
               value: "https://api.openai.com/v1"
+            # Set to gpt-6.2-sol to enable takeaways; blank sends a transcript digest.
+            - name: TLDW_LLM_MODEL
+              value: ""
             - name: TLDW_POLL_BASE_SECONDS
               value: "600"
             - name: TLDW_POLL_CAP_SECONDS

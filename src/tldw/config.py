@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from urllib.parse import urlsplit
+from typing import Literal
 
 import yaml
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tldw.youtube import CHANNEL_ID_RE
@@ -58,11 +58,10 @@ class Settings(BaseSettings):
         TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS: retry delay and shared pause for HTTP 403.
         TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS: cap on pauses after failed recovery probes.
         TLDW_YTDLP_COOKIES_FILE: optional Netscape-format cookies file.
-        TLDW_OPENAI_API_KEY: API key for audio transcription.
-        TLDW_OPENAI_BASE_URL: base URL for the audio transcription API.
-        TLDW_OPENCODE_URL: optional HTTPS origin for the OpenCode takeaway backend.
-        TLDW_OPENCODE_PASSWORD: server password, required when OpenCode is enabled.
-        TLDW_OPENCODE_DIRECTORY: absolute path to the agent workspace on the server.
+        TLDW_OPENAI_API_KEY: API key for audio transcription and optional takeaways.
+        TLDW_OPENAI_BASE_URL: base URL for the transcription and Responses APIs.
+        TLDW_LLM_MODEL: optional Responses API model for takeaways.
+        TLDW_LLM_REASONING_EFFORT: reasoning effort for takeaway generation.
         TLDW_LLM_TIMEOUT_SECONDS: overall budget for one takeaway call.
         TLDW_LLM_REQUEST_TIMEOUT_SECONDS: timeout for each HTTP request in a takeaway call.
         TLDW_LLM_MAX_INPUT_CHARS: hard cap on transcript characters sent to the LLM.
@@ -128,13 +127,14 @@ class Settings(BaseSettings):
     # Optional yt-dlp cookies (Netscape format) for reliability.
     ytdlp_cookies_file: Path | None = None
 
-    # OpenAI audio transcription connection settings.
+    # Shared OpenAI connection settings.
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    # OpenCode summaries are optional. With no URL, send a plain digest.
-    opencode_url: str | None = None
-    opencode_password: SecretStr | None = None
-    opencode_directory: str = "/home/major/tldw-agent"
+    # With no summary model, send a plain transcript digest.
+    llm_model: str | None = None
+    llm_reasoning_effort: Literal[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = "medium"
     llm_timeout_seconds: float = 600.0
     llm_request_timeout_seconds: float = Field(default=240.0, gt=0)
     # Hard cap on transcript characters sent to the LLM. Longer transcripts are
@@ -203,38 +203,11 @@ class Settings(BaseSettings):
         stripped = value.strip()
         return stripped or None
 
-    @field_validator("openai_api_key", mode="before")
+    @field_validator("openai_api_key", "llm_model")
     @classmethod
-    def _normalize_openai_api_key(cls, value: str | None) -> str | None:
-        """Treat a blank OpenAI API key the same as an unset one.
-
-        ``.env.example`` ships ``TLDW_OPENAI_API_KEY=`` so a copied file has
-        an empty string. An empty string is a valid ``str`` but is falsy, and
-        the feature switch is "no key". Normalizing to ``None`` keeps that
-        contract honest for both env reads and direct construction.
-        """
-        if value is None:
-            return None
-        stripped = value.strip()
-        return stripped or None
-
-    @field_validator("opencode_url", mode="before")
-    @classmethod
-    def _validate_opencode_url(cls, value: str | None) -> str | None:
-        """Accept a blank setting or a credential-free HTTPS origin."""
-        if value is None or not value.strip():
-            return None
-        url = urlsplit(value.strip())
-        if (
-            url.scheme != "https"
-            or not url.hostname
-            or url.username is not None
-            or url.path not in ("", "/")
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("opencode_url must be an HTTPS origin")
-        return url.geturl().rstrip("/")
+    def _normalize_openai_option(cls, value: str | None) -> str | None:
+        """Treat blank OpenAI keys and summary models as unset."""
+        return (value or "").strip() or None
 
     @model_validator(mode="after")
     def _validate_youtube_cooldowns(self) -> Settings:
@@ -251,13 +224,10 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _validate_opencode_settings(self) -> Settings:
-        """Require a password and an absolute server path when OpenCode is enabled."""
-        if self.opencode_url:
-            if not self.opencode_password:
-                raise ValueError("TLDW_OPENCODE_PASSWORD is required with TLDW_OPENCODE_URL")
-            if not self.opencode_directory.startswith("/"):
-                raise ValueError("TLDW_OPENCODE_DIRECTORY must be an absolute server path")
+    def _validate_llm_settings(self) -> Settings:
+        """Require the shared OpenAI key when summaries are enabled."""
+        if self.llm_model and not self.openai_api_key:
+            raise ValueError("TLDW_OPENAI_API_KEY is required with TLDW_LLM_MODEL")
         return self
 
     @field_validator("include_shorts", "include_live", mode="before")

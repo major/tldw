@@ -59,13 +59,12 @@ Environment variables (all read from the `TLDW_` namespace):
 | `TLDW_YOUTUBE_FORBIDDEN_COOLDOWN_SECONDS` | No | `1800` | Retry delay for isolated HTTP 403 errors and initial pause for widespread 403s |
 | `TLDW_YOUTUBE_MAX_COOLDOWN_SECONDS` | No | `21600` | Maximum pause after failed recovery probes |
 | `TLDW_YTDLP_COOKIES_FILE` | No | unset | Optional path to a Netscape-format cookies file. Improves reliability when YouTube applies bot checks |
-| `TLDW_OPENAI_API_KEY` | Yes (for worker) | unset | API key required for audio transcription; the worker exits without it |
-| `TLDW_OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Base URL for the audio transcription API |
-| `TLDW_OPENCODE_URL` | No | unset | HTTPS origin of an OpenCode V2 server. Setting it selects OpenCode for takeaways |
-| `TLDW_OPENCODE_PASSWORD` | With OpenCode | unset | OpenCode server password. Set it through your deployment's secret configuration |
-| `TLDW_OPENCODE_DIRECTORY` | No | `/home/major/tldw-agent` | Absolute workspace path on the OpenCode server |
+| `TLDW_OPENAI_API_KEY` | Yes (for worker) | unset | Shared API key for transcription and optional summary generation; the worker exits without it |
+| `TLDW_OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | Base URL for audio transcription and summary generation |
+| `TLDW_LLM_MODEL` | No | unset | Responses API model for takeaways, e.g. `gpt-6.2-sol`. Blank or unset sends a plain transcript digest |
+| `TLDW_LLM_REASONING_EFFORT` | No | `medium` | Reasoning effort supported by the configured summary model |
 | `TLDW_LLM_TIMEOUT_SECONDS` | No | `600.0` | Overall budget for one takeaway call |
-| `TLDW_LLM_REQUEST_TIMEOUT_SECONDS` | No | `240.0` | Timeout for each HTTP request to the OpenCode server. Must be greater than 0 |
+| `TLDW_LLM_REQUEST_TIMEOUT_SECONDS` | No | `240.0` | HTTP timeout for the Responses API request. Must be greater than 0 |
 | `TLDW_LLM_MAX_INPUT_CHARS` | No | `300000` | Hard cap on transcript characters sent to the model. Longer transcripts are truncated with a warning |
 | `TLDW_TAKEAWAY_MAX_BULLETS` | No | `5` | Maximum bullets kept per takeaway |
 | `TLDW_AUDIO_DOWNLOAD_DELAY_SECONDS` | No | `300` | Delay before the first audio download. Debounces notifications and gives YouTube's pipeline time to finish producing the video |
@@ -100,7 +99,7 @@ Keep `TLDW_QUEUE_FILE` (and its parent directory), `TLDW_TRANSCRIPT_DIR`, and `T
 
 ### Worker concurrency and recovery
 
-The worker claims at most four videos at once; the rest stay in SQLite. YouTube downloads and recovery probes stay serial, with at least five seconds between the end of one probe and the start of the next. ffmpeg compression handles one video at a time. Transcription, OpenCode, and Discord each handle at most two videos at a time, with one delivery at a time per webhook, including any Discord 429 retry. A later video can be delivered before an earlier one.
+The worker claims at most four videos at once; the rest stay in SQLite. YouTube downloads and recovery probes stay serial, with at least five seconds between the end of one probe and the start of the next. ffmpeg compression handles one video at a time. Transcription, summary generation, and Discord each handle at most two videos at a time, with one delivery at a time per webhook, including any Discord 429 retry. A later video can be delivered before an earlier one.
 
 A lock file beside the queue prevents two local schedulers from processing the same database. Don't remove it while the service is running. After a restart, the worker reclaims interrupted jobs and uses their last committed checkpoint: the compressed audio or the transcript. If Discord accepted a digest just before an interruption, a retry can post it again.
 
@@ -154,34 +153,36 @@ Search worker logs for `yt-dlp HTTP 403:` to see whether the failure happened be
 
 ### LLM video takeaways
 
-The worker sends audio to OpenAI for transcription and requires `TLDW_OPENAI_API_KEY`. If OpenCode is configured, the worker sends the transcript to OpenCode and renders the selected output layout as one Discord message. The default layout posts a briefing header plus three takeaway embeds. Each takeaway has a short title, a summary, and bullet points that may link back to supported timestamps in the video. Without OpenCode, Discord receives a plain digest with the first `TLDW_TRANSCRIPT_LINES` lines of the transcript.
+The worker sends audio to OpenAI for transcription and requires `TLDW_OPENAI_API_KEY`. Set `TLDW_LLM_MODEL` to send transcripts to the OpenAI Responses API and render the selected output layout as one Discord message. The default layout posts a briefing header plus three takeaway embeds. Each takeaway has a short title, a summary, and bullet points that may link back to supported timestamps in the video. With no summary model set, Discord receives a plain digest with the first `TLDW_TRANSCRIPT_LINES` lines of the transcript.
 
 Compressed audio is split without re-encoding when needed, with a size-aware interval of at most 20 minutes and a one-second boundary tolerance per chunk. Each chunk has a 24 MB safety cap. The source is limited to 128 chunks worth of bytes and 2,560 minutes. All chunks are validated before any request, including a duration metadata sanity check against the source; this does not prove the audio can be decoded. At most 128 generated chunks are accepted, but this is not a hard limit on files generated by ffmpeg. Normalized inputs and the total timeout (600 seconds by default) constrain preparation. Chunks are sent serially under that same timeout. Local validation failures stop retries, while tool and I/O failures retry. There is no chunk checkpoint, so a worker retry repeats earlier requests and may repeat billing. The original compressed audio is kept on failure. Failure reasons use fixed, sanitized descriptions; provider text is not included.
 
 The worker accepts plain strings as takeaway bullet text. If a field exceeds its character limit by at most 10%, the worker can shorten it at a word boundary and add an ellipsis. It must retain at least 90% of the field's character budget and pass the selected layout's validation.
 
-Invalid summary JSON, timeouts, connection errors, HTTP 429, and 5xx responses get up to 3 LLM attempts per video. The worker retries silently using the cached transcript. The backoff starts at `TLDW_POLL_BASE_SECONDS` and doubles up to `TLDW_POLL_CAP_SECONDS`. Retries use no YouTube download budget. Other API errors and failed transcript read checks are permanent.
+Invalid or incomplete summary replies, timeouts, connection errors, HTTP 429 rate limits, and 5xx responses get up to 3 LLM attempts per video. The worker retries silently using the cached transcript. The backoff starts at `TLDW_POLL_BASE_SECONDS` and doubles up to `TLDW_POLL_CAP_SECONDS`. Retries use no YouTube download budget. Authentication, configuration, exhausted quota, and content refusals are permanent failures.
 
 A permanent error, or a transient error on the third attempt, produces one failure notice. With `TLDW_DISCORD_ALERT_USER_ID` set, the worker queues a single analysis alert that mentions the user. If Discord is unavailable, the worker retries alert delivery without repeating analysis. Otherwise, when alerts are disabled, the worker posts a plain `⚠️ Summary failed` notice. The video is marked done with detail `llm_error` once the alert is queued or the plain notice is sent.
 
-#### OpenCode takeaways
+#### Configure OpenAI takeaways
 
-On the OpenCode server, place [`opencode/tldw-transcript.md`](opencode/tldw-transcript.md)
-at `$TLDW_OPENCODE_DIRECTORY/.opencode/agents/tldw-transcript.md`, using a
-dedicated workspace. Set `TLDW_OPENCODE_URL` and `TLDW_OPENCODE_PASSWORD` in the
-tldw deployment. The worker must be able to reach the HTTPS origin.
+Set `TLDW_LLM_MODEL=gpt-6.2-sol` and supply `TLDW_OPENAI_API_KEY` through your
+deployment's secret configuration. A custom `TLDW_OPENAI_BASE_URL` must support
+both audio transcription and Responses with strict Structured Outputs for the
+selected model. Reasoning effort defaults to `medium`.
 
-tldw uploads a UTF-8 transcript file to the agent workspace and attaches a
-header-only preview to a fresh session with the video title, selected prompt
-instructions, and the JSON schema generated from the selected output layout.
-The only tool allowed in that session is `read` on the uploaded file, so the
-agent can read the transcript by line range. Each session explicitly requests
-`openai/gpt-6.2-sol#medium`; OpenCode controls the output budget. Uploaded
-transcripts remain in the server workspace, and OpenCode stores the prompt,
-tool output, and reply in the session.
-tldw validates the raw JSON against the layout schema before sending it to
-Discord. Audio transcription still uses the OpenAI settings and requires
-`TLDW_OPENAI_API_KEY`.
+Each analysis attempt sends one request containing the video title, transcript,
+trusted briefing instructions, and a schema for the selected layout. The worker
+validates the resulting JSON before sending it to Discord. Requests set
+`store=false`; OpenAI's [API data retention policies][openai-data] still apply.
+
+**Migrating from OpenCode:** Remove `TLDW_OPENCODE_URL`, `TLDW_OPENCODE_PASSWORD`,
+and `TLDW_OPENCODE_DIRECTORY`, and set `TLDW_LLM_MODEL` to keep summaries enabled.
+The old settings are ignored. Before enabling summaries in production, compare
+the new briefings with the previous output on representative transcripts,
+including long videos, Ciovacco, and sources with few concrete details. Check
+claim accuracy, numbers, conditions, attribution, and output layout.
+
+[openai-data]: https://developers.openai.com/api/docs/guides/your-data/
 
 #### Channel-specific prompts and layouts
 

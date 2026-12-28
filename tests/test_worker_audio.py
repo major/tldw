@@ -1412,7 +1412,7 @@ async def test_transcript_loop_uses_real_compression(
     assert 0 < delays[0] <= DEFAULT_RECORD_PACING
 
 
-async def test_transcript_loop_transcribes_without_opencode(
+async def test_transcript_loop_transcribes_without_summary_model(
     async_queue_store: AsyncQueueStore, queue_store: QueueStore,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1421,7 +1421,7 @@ async def test_transcript_loop_transcribes_without_opencode(
         tmp_path,
         discord_webhook_url="https://discord.com/api/webhooks/x/y",
         openai_api_key="sk-test",
-        opencode_url=None,
+        llm_model="",
         audio_dir=tmp_path / "audio",
         transcribe_model="test-transcribe-model",
     )

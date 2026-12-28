@@ -104,8 +104,8 @@ def test_takeaway_bullet_timestamp_seconds_defaults_to_none() -> None:
 
 
 def test_system_prompt_mentions_optional_timestamps() -> None:
-    """The prompt tells the model it may omit timestamp_seconds."""
-    assert "timestamp_seconds" in SHARED_INSTRUCTIONS
+    """The prompt tells the model to use null for unsupported timestamps."""
+    assert "Use null for timestamp_seconds" in SHARED_INSTRUCTIONS
     assert "US English" in SHARED_INSTRUCTIONS
 
 
@@ -152,8 +152,8 @@ def test_format_layout_uses_selected_section_instructions_without_filler() -> No
     text = format_layout(layout)
 
     assert "verdict (Verdict): text, required. State the verdict." in text
-    assert "tags (Tags): bullets, optional; omit when empty" in text
-    assert "items: takeaways, optional; omit when empty. Rank the items." in text
+    assert "tags (Tags): bullets, optional; use null when empty" in text
+    assert "items: takeaways, optional; use null when empty. Rank the items." in text
     assert "None" not in text
 
 

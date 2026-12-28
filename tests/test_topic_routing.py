@@ -270,7 +270,7 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
     registry = load_topics(topic_file)
     settings = make_settings(
         tmp_path, topics_file=topic_file, discord_webhook_url=None, openai_api_key="key",
-        opencode_url="https://opencode.example.test", opencode_password="test-token",
+        llm_model="gpt-6.2-sol",
     )
     transcript = tmp_path / "cached.txt"
     transcript.write_text("transcript")
@@ -311,7 +311,7 @@ async def test_worker_binds_saved_topic_prompt_and_webhook(
         """Stop once the scheduler runs out of eligible work."""
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
+    monkeypatch.setattr(worker, "OpenAIAnalyzer", Analyzer)
     # Act
     async with httpx2.AsyncClient() as client:
         with pytest.raises(asyncio.CancelledError):
@@ -344,8 +344,8 @@ async def test_callback_restart_reassignment_preserves_saved_route(
         callback_url=None,
         discord_webhook_url=None,
         audio_download_delay_seconds=0,
-        opencode_url="https://opencode.example.test",
-        opencode_password="test-token",
+        openai_api_key=None,
+        llm_model=None,
     )
     transport = httpx2.MockTransport(lambda _: httpx2.Response(204))
     app = create_app(settings, transport=transport)
@@ -411,8 +411,11 @@ async def test_callback_restart_reassignment_preserves_saved_route(
         """Stop once the scheduler runs out of eligible work."""
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(worker, "OpenCodeAnalyzer", Analyzer)
-    worker_settings = settings.model_copy(update={"openai_api_key": "key"})
+    monkeypatch.setattr(worker, "OpenAIAnalyzer", Analyzer)
+    # Enable analysis only for the worker driven by this test.
+    worker_settings = settings.model_copy(
+        update={"openai_api_key": "test-key", "llm_model": "gpt-6.2-sol"}
+    )
 
     # Act
     store = await AsyncQueueStore.open(settings.queue_file)

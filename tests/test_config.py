@@ -24,6 +24,41 @@ from helpers import make_channels_file
 from tldw.config import Settings, resolve_channel_ids
 
 
+def test_llm_model_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The transcription key alone does not enable summary generation."""
+    monkeypatch.setenv("TLDW_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("TLDW_LLM_MODEL", "  ")
+
+    settings = Settings()
+
+    assert settings.llm_model is None
+    assert settings.llm_reasoning_effort == "medium"
+
+
+def test_llm_model_requires_openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit model must have a nonblank key."""
+    monkeypatch.setenv("TLDW_LLM_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("TLDW_OPENAI_API_KEY", " ")
+
+    with pytest.raises(ValidationError, match="TLDW_OPENAI_API_KEY is required"):
+        Settings()
+
+
+def test_llm_settings_accept_reasoning_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read a model and validated reasoning effort from configuration."""
+    monkeypatch.setenv("TLDW_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("TLDW_LLM_MODEL", " gpt-6.2-sol ")
+    monkeypatch.setenv("TLDW_LLM_REASONING_EFFORT", "high")
+
+    settings = Settings()
+    assert settings.llm_model == "gpt-6.2-sol"
+    assert settings.llm_reasoning_effort == "high"
+
+    monkeypatch.setenv("TLDW_LLM_REASONING_EFFORT", "unsupported")
+    with pytest.raises(ValidationError, match="llm_reasoning_effort"):
+        Settings()
+
+
 @pytest.fixture
 def settings_kwargs() -> Iterator[Callable[..., dict[str, Any]]]:
     """Yield a factory that returns Settings constructor kwargs.
